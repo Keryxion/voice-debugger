@@ -96,12 +96,12 @@ function renderDiagnostics(r,gen){
   section.append(node('h2','','Wake arbitration'));
   for(const election of r.elections){
    const box=node('div','inspector');
-   box.append(node('p','helper',`${election.source}${election.policy?` · ${election.policy}`:''}${election.decided_by?` · Decided by ${election.decided_by}`:''}`));
+   box.append(node('p','helper',`${election.source}${election.policy?` · ${election.policy}`:''}${election.window_ms!=null?` · ${election.window_ms} ms window`:''}${election.decided_by?` · Decided by ${election.decided_by}`:''}`));
    if(election.note)box.append(node('p','helper',election.note));
    if(election.policy==='wake_signal')box.append(node('p','helper','Ranking: confidence, then volume, then detection time, then arrival order.'));
    const table=node('table','claims');
-   const head=node('tr');for(const text of ['Device','Confidence','Volume','Heard at','Decision'])head.append(node('th','',text));table.append(head);
-   for(const c of election.claims||[]){const row=node('tr');for(const text of [c.device_name||c['session.id'],c['wake.confidence']?.toFixed(4)??'—',c['wake.volume']?.toFixed(5)??'—',c['wake.heard_at']?date(c['wake.heard_at']):'—',c['claim.outcome']])row.append(node('td','',text));table.append(row);}
+   const head=node('tr');for(const text of ['Device','Confidence','Volume','Heard at','Arrival','Decision'])head.append(node('th','',text));table.append(head);
+   for(const c of election.claims||[]){const row=node('tr');for(const text of [c.device_name||c['session.id'],c['wake.confidence']?.toFixed(4)??'—',c['wake.volume']?.toFixed(5)??'—',c['wake.heard_at']?new Date(c['wake.heard_at']).toLocaleTimeString(undefined,{hour:'2-digit',minute:'2-digit',second:'2-digit',fractionalSecondDigits:3}):'—',c['claim.arrival']??'—',c['claim.outcome']])row.append(node('td','',text));table.append(row);}
    box.append(table);section.append(box);
   }
  }
