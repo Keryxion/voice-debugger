@@ -11,6 +11,17 @@ Select a recording to see conversation bubbles with microphone and reply playbac
 this reply** to compare echo against reply audio. The microphone window also covers idle audio or
 connections with no transcripts. Expand the JSONL timeline for the original events.
 
+Wake arbitration lists candidate confidence, volume and detection time, with the winner and
+ranking input that decided the election. Capture diagnostics show VAD acceptance/rejection,
+endpointing and STT start/skip/error/completion even when there are no conversation frames.
+Activations without turns still have microphone playback and graphs. Recorder overflow is
+shown as an incomplete capture, rather than implying the server rejected speech.
+
+For older captures, the viewer can compare candidates with matching recorded wake-decision
+timestamps and show this session's onset, endpoint and turn-result messages from the local
+`$HERMES_HOME/logs/gateway.log`. These are labeled as reconstructed comparisons or server-log
+observations; the original JSONL is not modified.
+
 The sidebar updates every two seconds while the page is visible. Select a recording and use
 **Delete recording** to move its microphone WAV, reply WAV and JSONL into a private
 `deleted/` folder inside the recording directory, removing the set from the viewer immediately

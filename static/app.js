@@ -66,6 +66,7 @@ async function select(id, updateURL=true){
   $('#title').textContent=r.device;$('#subtitle').textContent=`${date(r.start)} · ${r.session_id || r.id}`;
   const info=$('#summary');info.replaceChildren();
   for(const [label,value] of [['Exchanges',r.turns.length],['Microphone',`${r.rate/1000} kHz`],['Reply',`${r.output_rate/1000} kHz`],['Detector',r.vad||'Unknown'],['Duration',seconds((r.end-r.start)/1000)]]){const d=node('div');d.append(node('small','',label),node('strong','',value));info.append(d);}
+  renderDiagnostics(r,gen);
   const conversation=$('#conversation');conversation.replaceChildren();
   for(const t of r.turns){
    const userEnd=t.user_end || t.speaking || t.end;
@@ -88,6 +89,33 @@ async function select(id, updateURL=true){
   notice('');
  }catch(e){if(gen===generation){clearSelection(false);renderList();notice(e.message);}}
 }
+function renderDiagnostics(r,gen){
+ const section=$('#diagnostics');section.replaceChildren();
+ if(r.incomplete)section.append(node('p','capture-warning',r.recording_stopped?`Recording stopped: ${r.recording_stopped}. Later server activity may be missing.`:'Incomplete capture: the server log shows activity after this recording stopped. Missing exchanges here do not mean the server rejected the audio.'));
+ if(r.elections?.length){
+  section.append(node('h2','','Wake arbitration'));
+  for(const election of r.elections){
+   const box=node('div','inspector');
+   box.append(node('p','helper',`${election.source}${election.policy?` · ${election.policy}`:''}${election.decided_by?` · Decided by ${election.decided_by}`:''}`));
+   if(election.note)box.append(node('p','helper',election.note));
+   if(election.policy==='wake_signal')box.append(node('p','helper','Ranking: confidence, then volume, then detection time, then arrival order.'));
+   const table=node('table','claims');
+   const head=node('tr');for(const text of ['Device','Confidence','Volume','Heard at','Decision'])head.append(node('th','',text));table.append(head);
+   for(const c of election.claims||[]){const row=node('tr');for(const text of [c.device_name||c['session.id'],c['wake.confidence']?.toFixed(4)??'—',c['wake.volume']?.toFixed(5)??'—',c['wake.heard_at']?date(c['wake.heard_at']):'—',c['claim.outcome']])row.append(node('td','',text));table.append(row);}
+   box.append(table);section.append(box);
+  }
+ }
+ if(r.vad?.blocks){section.append(node('p','helper',`VAD: ${r.vad.blocks} blocks · ${r.vad.accepted} onsets accepted · peak speech probability ${r.vad.max_probability.toFixed(3)} · longest speech run ${r.vad.max_speech_ms} ms`));section.append(node('p','helper',Object.entries(r.vad.reasons).map(([reason,count])=>`${reason}: ${count}`).join(' · ')));}
+ if(r.activity?.length){
+  section.append(node('h2','','Capture and transcription'));
+  const list=node('div','inspector');for(const event of r.activity){const line=node('p','helper');line.append(node('strong','',`${date(event.time)} · ${event.stage} · ${event.source}`),node('br'),node('span','',typeof event.detail==='string'?event.detail:JSON.stringify(event.detail)));list.append(line);}section.append(list);
+ }
+ if(!r.turns.length&&r.activations?.length){
+  section.append(node('h2','','Activations without conversation frames'));
+  for(const activation of r.activations){const card=node('article','bubble user');card.append(node('strong','',`${activation.claim.wake_word||'Activation'} · ${activation.decision||'No decision recorded'}`),node('p','helper',date(activation.time)));card.append(audioPanel(r,'input',activation.time-500,Math.max(activation.time+100,activation.end),'Captured microphone',gen));section.append(card);}
+ }
+}
+
 function bubble(role,text,t,id,interrupted=false){
  const b=node('article',`bubble ${role}`),identity=node('div','identity');identity.append(node('strong','',role==='user'?'Microphone / You':`Assistant${interrupted?' · interrupted':''}`),node('time','',date(t)));b.append(identity);if(text)b.append(node('div','text',text));b.title=`Turn ${id}`;return b;
 }

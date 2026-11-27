@@ -1,4 +1,5 @@
 import importlib.util
+from datetime import datetime
 import io
 import json
 from pathlib import Path
@@ -115,6 +116,34 @@ class AudioTests(unittest.TestCase):
         turn=viewer.describe(STEM,events)['turns'][0]
         self.assertEqual(turn['user'],'The request')
         self.assertEqual(turn['assistant'],'One two three four five')
+
+    def test_zero_turn_capture_shows_activation_vad_and_stt_skip(self):
+        events = [e for e in viewer.timeline(STEM) if e.get('event') == 'recording_started' or e.get('event') == 'audio']
+        events += [
+            {'event':'client','received_unix_ms':self.start+100,'frame':{'type':'wake','claim_id':'wake-1','wake_word':'test'}},
+            {'event':'server','received_unix_ms':self.start+200,'frame':{'type':'wake_grant','claim_id':'wake-1','wake_word':'test'}},
+            {'event':'diagnostic','received_unix_ms':self.start+300,'frame':{'type':'vad','probability':.9,'speech_ms':210,'accepted':False,'reason':'speech_too_short'}},
+            {'event':'diagnostic','received_unix_ms':self.start+400,'frame':{'type':'stt_skipped','reason':'capture_abandoned'}},
+            {'event':'recording_stopped','received_unix_ms':self.start+500,'reason':'queue_full'},
+        ]
+        (self.root/(STEM+'.jsonl')).write_text(''.join(json.dumps(e)+'\n' for e in events))
+        result=viewer.inspect_recording(STEM)
+        self.assertEqual(result['turns'],[])
+        self.assertEqual(len(result['activations']),1)
+        self.assertEqual(result['vad']['max_speech_ms'],210)
+        self.assertIn('stt skipped',[a['stage'] for a in result['activity']])
+        self.assertTrue(result['incomplete'])
+
+    def test_server_log_evidence_is_session_specific_and_does_not_change_jsonl(self):
+        root=self.root/'hermes';(root/'logs').mkdir(parents=True)
+        t=datetime.fromtimestamp((self.start+10000)/1000).strftime('%Y-%m-%d %H:%M:%S,000')
+        (root/'logs/gateway.log').write_text(t+' INFO loop: converse timing: session=synthetic outcome=completed\n'+t+' INFO loop: converse timing: session=other outcome=error\n')
+        path=self.root/(STEM+'.jsonl');before=path.read_bytes()
+        with patch.object(viewer,'HERMES_HOME',root):result=viewer.inspect_recording(STEM)
+        self.assertTrue(result['incomplete'])
+        self.assertEqual([a['stage'] for a in result['activity']],['Turn result'])
+        self.assertIn('outcome=completed',result['activity'][0]['detail'])
+        self.assertEqual(path.read_bytes(),before)
 
 
 class AuthTests(unittest.IsolatedAsyncioTestCase):

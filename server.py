@@ -1,5 +1,6 @@
 """Interaction viewer. Authentication is delegated to the local Hermes WebUI."""
 import asyncio
+from datetime import datetime
 import io
 from html import escape
 import json
@@ -270,9 +271,103 @@ async def delete(request):
     return web.json_response({'deleted': True})
 
 
+def inspect_recording(stem):
+    events = timeline(stem)
+    result = describe(stem, events)
+    diagnostic = [e for e in events if e.get('event') == 'diagnostic']
+    activity = []
+    for e in events:
+        f = e.get('frame', {})
+        kind = f.get('type')
+        if e.get('event') == 'recording_stopped':
+            activity.append({'time': stamp(e), 'stage': 'Recording stopped', 'detail': e.get('reason'), 'source': 'JSONL'})
+        elif e.get('event') == 'diagnostic' and kind in ('capture_started', 'capture_abandoned', 'endpoint', 'stt_started', 'stt_completed', 'stt_skipped', 'stt_error'):
+            fields = {k: v for k, v in f.items() if k not in ('type', 'text')}
+            activity.append({'time': stamp(e), 'stage': kind.replace('_', ' '), 'detail': fields, 'source': 'JSONL'})
+    vad = [e['frame'] for e in diagnostic if e.get('frame', {}).get('type') == 'vad']
+    result['vad'] = {'blocks': len(vad), 'accepted': sum(bool(f.get('accepted')) for f in vad),
+                     'max_probability': max((f.get('probability') or 0 for f in vad), default=0),
+                     'max_speech_ms': max((f.get('speech_ms') or 0 for f in vad), default=0),
+                     'reasons': {reason: sum(f.get('reason') == reason for f in vad) for reason in {f.get('reason') for f in vad}}}
+    elections = [e['frame'] for e in diagnostic if e.get('frame', {}).get('type') == 'arbitration']
+    for election in elections:
+        election['source'] = 'JSONL election decision'
+    activations = []
+    for e in events:
+        f = e.get('frame', {})
+        if e.get('event') != 'client' or f.get('type') not in ('wake', 'heard'):
+            continue
+        decision = next((d for d in events if d.get('event') == 'server'
+                         and d.get('frame', {}).get('claim_id') == f.get('claim_id')
+                         and d.get('frame', {}).get('type') in ('wake_grant', 'wake_deny')), None)
+        activations.append({'time': stamp(e), 'claim': f, 'decision': decision.get('frame', {}).get('type') if decision else None,
+                            'end': min(result['end'], next((stamp(n) for n in events if stamp(n) > stamp(e) and n.get('frame', {}).get('type') == 'wake'), result['end']))})
+        if elections or not decision:
+            continue
+        # Older captures: compare claims whose decision frames share this decision time.
+        claims = []
+        for path in ROOT.glob('input-*.jsonl'):
+            if path.is_symlink() or not ID.fullmatch(path.stem):
+                continue
+            try:
+                with path.open() as file:
+                    meta = json.loads(next(file))
+                    wakes = {}
+                    for line in file:
+                        if '"wake"' not in line and '"wake_grant"' not in line and '"wake_deny"' not in line:
+                            continue
+                        try:
+                            other = json.loads(line)
+                        except ValueError:
+                            continue
+                        frame = other.get('frame', {})
+                        if frame.get('type') == 'wake':
+                            wakes[frame.get('claim_id')] = frame
+                        elif (abs(stamp(other) - stamp(decision)) <= 20 and frame.get('wake_word') == f.get('wake_word')
+                              and frame.get('claim_id') in wakes):
+                            wake = wakes[frame['claim_id']]
+                            claims.append({'device_name': meta.get('device_name'), 'session.id': meta.get('session_id'),
+                                           'claim_id': wake.get('claim_id'), 'wake.confidence': wake.get('confidence'),
+                                           'wake.volume': wake.get('volume'), 'wake.heard_at': wake.get('heard_at'),
+                                           'claim.outcome': 'granted' if frame['type'] == 'wake_grant' else 'denied'})
+            except (OSError, ValueError, StopIteration):
+                continue
+        winner = next((c for c in claims if c['claim.outcome'] == 'granted'), None)
+        note = None
+        if winner and all(isinstance(c.get('wake.confidence'), (int, float)) for c in claims):
+            if all(c is winner or c['wake.confidence'] < winner['wake.confidence'] for c in claims):
+                note = 'The winner reports the highest confidence in these recorded claims.'
+        elections.append({'source': 'Matching recorded wake-decision times', 'claims': claims, 'note': note})
+    # Historical recordings can stop before the server does. Only expose known stage messages
+    # with this exact session ID; no unrelated gateway messages or transcript text are included.
+    if not diagnostic and result.get('session_id'):
+        try:
+            with (HERMES_HOME / 'logs/gateway.log').open(errors='replace') as file:
+                for line in file:
+                    if f"session={result['session_id']} " not in line:
+                        continue
+                    for marker, stage in [('converse onset:', 'Speech accepted'), ('converse endpoint:', 'Capture endpoint'), ('converse timing:', 'Turn result')]:
+                        if marker not in line:
+                            continue
+                        try:
+                            t = datetime.strptime(line[:23], '%Y-%m-%d %H:%M:%S,%f').timestamp() * 1000
+                        except ValueError:
+                            continue
+                        activity.append({'time': t, 'stage': stage, 'detail': line.split(marker, 1)[1].strip(), 'source': 'Server log'})
+                        break
+        except OSError:
+            pass
+    result['activity'] = sorted(activity, key=lambda x: x['time'])
+    result['elections'] = elections
+    result['activations'] = activations
+    result['recording_stopped'] = next((e.get('reason') for e in events if e.get('event') == 'recording_stopped'), None)
+    result['incomplete'] = bool(result['recording_stopped']) or any(a['time'] > result['end'] + 1000 for a in activity if a['source'] == 'Server log')
+    return result
+
+
 async def detail(request):
     stem = request.match_info['stem']
-    return web.json_response(await asyncio.to_thread(lambda: describe(stem, timeline(stem))))
+    return web.json_response(await asyncio.to_thread(inspect_recording, stem))
 
 
 async def audio(request):
