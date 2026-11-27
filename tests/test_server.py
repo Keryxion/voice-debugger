@@ -81,6 +81,41 @@ class AudioTests(unittest.TestCase):
         (self.root/('input-'+'b'*32+'.jsonl')).symlink_to(self.root/(STEM+'.jsonl'))
         with self.assertRaises(web.HTTPNotFound):viewer.timeline('input-'+'b'*32)
 
+    def test_burst_reply_preserves_first_sample_and_microphone_tail(self):
+        samples = np.arange(92736).astype('<i2')
+        with wave.open(str(self.root/(STEM+'-output.wav')), 'wb') as wav:
+            wav.setnchannels(1);wav.setsampwidth(2);wav.setframerate(24000);wav.writeframes(samples.tobytes())
+        events = [e for e in viewer.timeline(STEM) if e.get('event') == 'recording_started' or e.get('direction') == 'input']
+        offset = 0
+        for time, count in [(3000,16384),(3001,16384),(3001,16384),(3549,16384),(4231,16384),(4914,10816)]:
+            events.append({'event':'audio','direction':'output','received_unix_ms':self.start+time,
+                           'offset_samples':offset,'samples':count})
+            offset += count
+        for direction,time,frame in [
+            ('server',500,{'type':'wake_grant','claim_id':'wake-2','wake_word':'Hey Arya'}),
+            ('server',1500,{'type':'thinking','turn_id':'count'}),
+            ('server',3000,{'type':'speaking','turn_id':'count'}),
+            ('server',4930,{'type':'turn_done','turn_id':'count'}),
+            ('client',7788,{'type':'state','state':'listening','turn_id':'count'})]:
+            events.append({'event':direction,'received_unix_ms':self.start+time,'frame':frame})
+        events.sort(key=viewer.stamp)
+        (self.root/(STEM+'.jsonl')).write_text(''.join(json.dumps(e)+'\n' for e in events))
+        reply,_,_=viewer.clip(STEM,'output',self.start+2750,self.start+4930)
+        np.testing.assert_array_equal(reply,samples)
+        turn=viewer.describe(STEM,events)['turns'][0]
+        self.assertEqual(turn['playback_end'],self.start+7788)
+        self.assertEqual(turn['activation']['claim_id'],'wake-2')
+        self.assertEqual(turn['user_end'],self.start+1500)
+
+    def test_diagnostic_transcripts_do_not_duplicate_wire_transcripts(self):
+        events=viewer.timeline(STEM)
+        for role,text in [('user','The request'),('assistant','One two three four five')]:
+            events.append({'event':'diagnostic','received_unix_ms':self.start+4000,
+                           'frame':{'type':'transcript','turn_id':'test-turn','role':role,'text':text}})
+        turn=viewer.describe(STEM,events)['turns'][0]
+        self.assertEqual(turn['user'],'The request')
+        self.assertEqual(turn['assistant'],'One two three four five')
+
 
 class AuthTests(unittest.IsolatedAsyncioTestCase):
     async def asyncSetUp(self):

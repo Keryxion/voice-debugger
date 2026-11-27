@@ -52,15 +52,22 @@ To remove, delete only `/etc/traefik/dyn/voice-debugger.yml` and disable the use
 - Expects the three-file hermes-converse format: `input-<id>.wav`, `input-<id>-output.wav`,
   and `input-<id>.jsonl`. IDs are 32 hexadecimal characters. Live/incomplete final JSONL lines
   are tolerated, as are WAV headers that have not been finalized yet.
-- Turns are grouped by `turn_id`; transcripts come from recorded server frames. A client that
-  did not request transcripts still gets audio cards when reply frames exist. Text is not
-  reconstructed through a second transcription service.
+- Turns are grouped by `turn_id`; transcripts come from recorder-local diagnostic events,
+  independently of the client's transcript option. Older captures without these events can
+  display server transcript frames when present; otherwise the viewer explains that the client
+  did not request transcripts. Text is not reconstructed through a second transcription service.
+  Wake-word grants are shown on the user card, with the wake phrase and claim ID; new diagnostic
+  transcripts carry the turn's wake-versus-follow-up origin explicitly.
 - The user card is microphone **context** before the reply, rather than a claimed precise VAD
   boundary. It can include silence and earlier playback. Long idle periods are limited to the
   last 120 seconds. Use the microphone window to inspect another section of the recording.
 - Clips are limited to 120 seconds per request. Times above the graphs refer to wall-clock
   recording time; the playback axis follows the concatenated PCM samples. Missing packets and
   wall-clock gaps are visible in JSONL, and are not filled with synthetic silence.
+- Outgoing clips select whole PCM chunks by send time, preserving their beginning even when
+  the server sends multiple chunks ahead of playback. Microphone comparison continues through
+  the client's listening report for the turn; without one, it estimates completion from queued
+  PCM duration. These are playback context windows, not measured AEC delay.
 - Reply timestamps are server chunk times, not measured speaker playback. The microphone is
   the signal received from the client, after any device processing; it is not pre-AEC capture.
 - Spectrogram: Hann-windowed 512-point FFT, linear frequency axis, −100 to 0 dBFS color scale

@@ -52,19 +52,39 @@ def describe(stem, events):
     turns = []
     by_id = {}
     boundary = start
+    diagnostic_turns = {e['frame'].get('turn_id') for e in events
+                        if e.get('event') == 'diagnostic' and e.get('frame', {}).get('type') == 'transcript'}
+    activation = None
+    ready = next((e.get('frame', {}) for e in events if e.get('frame', {}).get('type') == 'ready'), {})
     for e in events:
         f = e.get('frame', {})
-        if e.get('event') != 'server':
+        if e.get('event') == 'client' and f.get('type') == 'state' and f.get('state') == 'listening':
+            if f.get('turn_id') in by_id:
+                by_id[f['turn_id']]['playback_end'] = stamp(e)
+            else:
+                boundary = stamp(e)
+        if e.get('event') not in ('server', 'diagnostic'):
             continue
+        if f.get('type') == 'wake_grant':
+            activation = {'kind': 'wake_word', 'wake_word': f.get('wake_word'),
+                          'claim_id': f.get('claim_id'), 'time': stamp(e)}
+            boundary = stamp(e)
+
         kind, tid, t = f.get('type'), f.get('turn_id'), stamp(e)
         if not tid or kind not in ('transcript', 'speaking', 'turn_done', 'interrupted', 'thinking'):
             continue
         if tid not in by_id:
-            turn = {'id': tid, 'start': boundary, 'end': end, 'user': '', 'assistant': '', 'speaking': None, 'interrupted': False}
+            turn = {'id': tid, 'start': boundary, 'end': end, 'user': '', 'assistant': '', 'speaking': None, 'interrupted': False, 'activation': activation, 'playback_end': None}
             turns.append(turn)
             by_id[tid] = turn
+            activation = None
+            turn['user_end'] = t
         turn = by_id[tid]
         if kind == 'transcript':
+            if tid in diagnostic_turns and e.get('event') != 'diagnostic':
+                continue
+            if f.get('activation'):
+                turn['activation'] = f['activation']
             role = f.get('role')
             text = f.get('text')
             if text and role == 'user':
@@ -79,9 +99,20 @@ def describe(stem, events):
         elif kind == 'turn_done':
             turn['end'] = t
             boundary = t
+    for turn in turns:
+        if turn['speaking'] is None:
+            continue
+        cursor = turn['speaking']
+        for e in events:
+            t = stamp(e)
+            if (e.get('event') == 'audio' and e.get('direction') == 'output'
+                    and turn['speaking'] - 250 <= t <= turn['end']):
+                cursor = max(cursor, t) + e.get('samples', 0) * 1000 / meta.get('output_rate', 24000)
+        turn['playback_end'] = turn['playback_end'] or max(turn['end'], cursor)
     return {'id': stem, 'session_id': meta.get('session_id'), 'device': meta.get('device_name') or 'Unnamed device',
             'vad': meta.get('vad'), 'rate': meta.get('rate', 16000), 'output_rate': meta.get('output_rate', 24000),
-            'start': start, 'end': end, 'events': len(events), 'turns': turns}
+            'start': start, 'end': end, 'events': len(events), 'turns': turns,
+            'transcripts_requested': ready.get('transcripts')}
 
 
 def list_recordings():
@@ -135,7 +166,11 @@ def clip(stem, direction, start, end):
         offset = e.get('offset_samples', 0)
         count = e.get('samples', e.get('bytes', 0) // 2)
         t = stamp(e)
-        # Receipt timestamp marks chunk arrival; the chunk represents its preceding duration.
+        if direction == 'output':
+            if start <= t <= end:
+                selected.append((offset, offset + count))
+            continue
+        # Microphone chunks represent audio preceding arrival.
         chunk_start = t - count * 1000 / rate
         if t >= start and chunk_start <= end:
             first = offset + max(0, round((start - chunk_start) * rate / 1000))

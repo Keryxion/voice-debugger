@@ -31,15 +31,16 @@ async function select(id){
    const userEnd=t.user_end || t.speaking || t.end;
    const userStart=Math.max(t.start,userEnd-120000);
    if(t.user || userEnd>userStart){
-    const b=bubble('user',t.user||'No transcript recorded',userEnd,t.id);b.append(node('p','helper','Microphone context before the reply; may include silence or the preceding reply.'));
+    const b=bubble('user',t.user|| (r.transcripts_requested===false?'Device did not request transcripts':'No transcript recorded'),userEnd,t.id);
+    if(t.activation) b.append(node('p','helper',`${t.activation.kind==='wake_word'||t.activation.kind==='wake'?'Wake word':'Activation'}: ${t.activation.wake_word || t.activation.kind} · ${t.activation.claim_id || ''}`));b.append(node('p','helper','Microphone context before the reply; may include silence or the preceding reply.'));
     b.append(audioPanel(r,'input',userStart,userEnd,'Microphone',gen));conversation.append(b);
    }
    if(t.speaking!==null || t.assistant){
     const start=t.speaking || t.user_end || t.start;const end=Math.max(start+100,t.end);
-    const b=bubble('assistant',t.assistant||'No transcript recorded',start,t.id,t.interrupted);
+    const b=bubble('assistant',t.assistant||(r.transcripts_requested===false?'Device did not request transcripts':'No transcript recorded'),start,t.id,t.interrupted);
     b.append(audioPanel(r,'output',start-250,end,'Reply audio',gen));
     const mic=node('details');mic.append(node('summary','','Microphone during this reply · AEC comparison'));
-    mic.addEventListener('toggle',()=>{if(mic.open&&!mic.dataset.loaded){mic.dataset.loaded='1';mic.append(audioPanel(r,'input',start-250,end,'Microphone during reply',gen));}});
+    mic.addEventListener('toggle',()=>{if(mic.open&&!mic.dataset.loaded){mic.dataset.loaded='1';mic.append(audioPanel(r,'input',start-250,t.playback_end || end,'Microphone during reply',gen));}});
     b.append(mic);conversation.append(b);
    }
   }
