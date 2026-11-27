@@ -1,12 +1,11 @@
 [Unit]
-Description=Voice Debugger (Hermes recordings)
+Description=Voice Debugger
 After=network-online.target hermes-webui.service
 
 [Service]
 Type=simple
 WorkingDirectory=%h/voice-debugger
-ExecStart=%h/.hermes/hermes-agent/venv/bin/python %h/voice-debugger/server.py
-Environment=RECORDINGS_DIR=%h/.hermes/logs/converse-recordings
+ExecStart=%h/voice-debugger/.venv/bin/python %h/voice-debugger/server.py
 Environment=WEBUI_URL=http://127.0.0.1:8787
 Restart=on-failure
 RestartSec=5

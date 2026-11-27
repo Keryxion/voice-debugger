@@ -1,6 +1,7 @@
 """Read-only interaction viewer. Authentication is delegated to the local Hermes WebUI."""
 import asyncio
 import io
+from html import escape
 import json
 import os
 from pathlib import Path
@@ -11,9 +12,14 @@ import wave
 from aiohttp import ClientSession, ClientTimeout, web
 import numpy as np
 
-ROOT = Path(os.environ.get('RECORDINGS_DIR', str(Path.home() / '.hermes/logs/converse-recordings')))
+HERMES_HOME = Path(os.environ.get('HERMES_HOME', str(Path.home() / '.hermes'))).expanduser()
+ROOT = Path(os.environ.get('RECORDINGS_DIR', str(HERMES_HOME / 'logs/converse-recordings'))).expanduser()
 STATIC = Path(__file__).parent / 'static'
 WEBUI = os.environ.get('WEBUI_URL', 'http://127.0.0.1:8787')
+WEBUI_PATH = os.environ.get('WEBUI_PATH', '/ui').rstrip('/')
+if WEBUI_PATH and (not WEBUI_PATH.startswith('/') or WEBUI_PATH.startswith('//')
+                   or any(c in WEBUI_PATH for c in ('?', '#', '..'))):
+    raise ValueError('WEBUI_PATH must be a same-origin URL path')
 ID = re.compile(r'input-[a-f0-9]{32}\Z')
 MAX_CLIP_SECONDS = 120
 
@@ -55,7 +61,6 @@ def describe(stem, events):
     diagnostic_turns = {e['frame'].get('turn_id') for e in events
                         if e.get('event') == 'diagnostic' and e.get('frame', {}).get('type') == 'transcript'}
     activation = None
-    ready = next((e.get('frame', {}) for e in events if e.get('frame', {}).get('type') == 'ready'), {})
     for e in events:
         f = e.get('frame', {})
         if e.get('event') == 'client' and f.get('type') == 'state' and f.get('state') == 'listening':
@@ -111,8 +116,7 @@ def describe(stem, events):
         turn['playback_end'] = turn['playback_end'] or max(turn['end'], cursor)
     return {'id': stem, 'session_id': meta.get('session_id'), 'device': meta.get('device_name') or 'Unnamed device',
             'vad': meta.get('vad'), 'rate': meta.get('rate', 16000), 'output_rate': meta.get('output_rate', 24000),
-            'start': start, 'end': end, 'events': len(events), 'turns': turns,
-            'transcripts_requested': ready.get('transcripts')}
+            'start': start, 'end': end, 'events': len(events), 'turns': turns}
 
 
 def list_recordings():
@@ -286,6 +290,12 @@ async def lifecycle(app):
         yield
 
 
+async def index(request):
+    template = await asyncio.to_thread((STATIC / 'index.html').read_text)
+    return web.Response(text=template.replace('__WEBUI_PATH__', escape(WEBUI_PATH, quote=True)),
+                        content_type='text/html')
+
+
 def create_app():
     app = web.Application(middlewares=[auth])
     app.cleanup_ctx.append(lifecycle)
@@ -293,7 +303,7 @@ def create_app():
     app.router.add_get('/api/recordings/{stem}', detail)
     app.router.add_get('/api/recordings/{stem}/audio', audio)
     app.router.add_get('/api/recordings/{stem}/events', raw)
-    app.router.add_get('/', lambda request: web.FileResponse(STATIC / 'index.html'))
+    app.router.add_get('/', index)
     app.router.add_static('/static/', STATIC)
     return app
 

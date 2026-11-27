@@ -25,6 +25,9 @@ python -m venv .venv
 RECORDINGS_DIR="$HOME/.hermes/logs/converse-recordings" .venv/bin/python server.py
 ```
 
+Recordings default to `$HERMES_HOME/logs/converse-recordings`, with `HERMES_HOME` defaulting to
+`~/.hermes`. `RECORDINGS_DIR` overrides the recording directory.
+
 Listens only on `127.0.0.1:8793`. `WEBUI_URL` defaults to `http://127.0.0.1:8787` and `PORT` to 8793.
 Traefik strips `/voice-debugger` before forwarding. Frontend assets are local, without a CDN or build.
 Enable capture in hermes-converse separately with `HERMES_VOICE_DEBUG=1` and
@@ -32,20 +35,29 @@ Enable capture in hermes-converse separately with `HERMES_VOICE_DEBUG=1` and
 
 ## Deployment
 
-The service uses the local Hermes Python environment (aiohttp and numpy).
-Copy the checkout to `~/voice-debugger`, then on the Hermes machine:
+Clone the repository to `~/voice-debugger` on the Hermes machine and create its Python environment:
 
 ```sh
+cd ~/voice-debugger
+python3 -m venv .venv
+.venv/bin/pip install -r requirements.txt
 install -m 644 deploy/voice-debugger.service ~/.config/systemd/user/voice-debugger.service
 systemctl --user daemon-reload
 systemctl --user enable --now voice-debugger
-sudo install -m 644 deploy/traefik.yml /etc/traefik/dyn/voice-debugger.yml
 ```
 
-Traefik watches its dynamic directory. No gateway restart is needed for the viewer.
-To update, copy the latest checkout to the same directory and run
-`systemctl --user restart voice-debugger`.
-To remove, delete only `/etc/traefik/dyn/voice-debugger.yml` and disable the user service.
+The service uses the current user's Hermes home. For a custom home or recording location, set
+`HERMES_HOME` or `RECORDINGS_DIR` in a systemd service override. Set `WEBUI_URL` when the local
+WebUI listens on another address. Set `WEBUI_PATH` when its same-origin browser mount differs
+from `/ui` (use `/` for a root mount).
+
+For Traefik, copy `deploy/traefik.yml`, replace `hermes.example.com` with the machine's hostname,
+and adjust the entry point and certificate resolver to match its existing configuration.
+Install that edited file into Traefik's dynamic configuration directory. It routes
+`https://<hostname>/voice-debugger/` to the local service and strips the URL prefix.
+
+To update, copy or pull the latest checkout and run `systemctl --user restart voice-debugger`.
+To remove, delete the viewer's Traefik configuration and disable the user service.
 
 ## Interpretation
 
@@ -54,8 +66,7 @@ To remove, delete only `/etc/traefik/dyn/voice-debugger.yml` and disable the use
   are tolerated, as are WAV headers that have not been finalized yet.
 - Turns are grouped by `turn_id`; transcripts come from recorder-local diagnostic events,
   independently of the client's transcript option. Older captures without these events can
-  display server transcript frames when present; otherwise the viewer explains that the client
-  did not request transcripts. Text is not reconstructed through a second transcription service.
+  display server transcript frames when present.
   Wake-word grants are shown on the user card, with the wake phrase and claim ID; new diagnostic
   transcripts carry the turn's wake-versus-follow-up origin explicitly.
 - The user card is microphone **context** before the reply, rather than a claimed precise VAD
