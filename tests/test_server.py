@@ -1,0 +1,126 @@
+import importlib.util
+import io
+import json
+from pathlib import Path
+import tempfile
+import unittest
+import wave
+from unittest.mock import patch
+
+import numpy as np
+from aiohttp import web
+from aiohttp.test_utils import TestClient, TestServer
+
+spec = importlib.util.spec_from_file_location('viewer', Path(__file__).parents[1] / 'server.py')
+viewer = importlib.util.module_from_spec(spec)
+spec.loader.exec_module(viewer)
+STEM = 'input-' + 'a' * 32
+
+
+def fixture(root):
+    start = 1800000000000
+    events = [{'event': 'recording_started', 'unix_ms': start, 'rate': 16000,
+               'output_rate': 24000, 'device_name': 'Synthetic test microphone', 'session_id': 'synthetic'}]
+    for direction, rate, suffix in [('input', 16000, '.wav'), ('output', 24000, '-output.wav')]:
+        t = np.arange(rate * 6) / rate
+        signal = (.22 * np.sin(2*np.pi*(330 if direction == 'input' else 660)*t) * (np.sin(t*5)**2) * 32767).astype('<i2')
+        with wave.open(str(root / (STEM + suffix)), 'wb') as wav:
+            wav.setnchannels(1);wav.setsampwidth(2);wav.setframerate(rate);wav.writeframes(signal.tobytes())
+        for i in range(60):
+            events.append({'event': 'audio', 'direction': direction, 'received_unix_ms': start+(i+1)*100,
+                           'offset_samples': i*rate//10, 'samples': rate//10})
+    def frame(t, **f):
+        events.append({'event': 'server', 'received_unix_ms': start+t, 'frame': {'turn_id': 'test-turn', **f}})
+    frame(2500, type='transcript', role='user', text='How does the microphone sound?')
+    frame(3000, type='speaking')
+    frame(3100, type='transcript', role='assistant', text='Here is a synthetic reply for checking the viewer.')
+    frame(6000, type='turn_done')
+    events.sort(key=viewer.stamp)
+    (root / (STEM + '.jsonl')).write_text(''.join(json.dumps(e)+'\n' for e in events))
+    return start
+
+
+class AudioTests(unittest.TestCase):
+    def setUp(self):
+        self.tmp = tempfile.TemporaryDirectory()
+        self.root = Path(self.tmp.name)
+        self.start = fixture(self.root)
+        self.root_patch = patch.object(viewer, 'ROOT', self.root)
+        self.root_patch.start()
+
+    def tearDown(self):
+        self.root_patch.stop();self.tmp.cleanup()
+
+    def test_clip_alignment_and_levels(self):
+        samples, rate, _ = viewer.clip(STEM, 'input', self.start+1000, self.start+2000)
+        self.assertEqual(len(samples), rate)
+        expected, _ = viewer.pcm_read(self.root/(STEM+'.wav'),rate,rate*2)
+        np.testing.assert_array_equal(samples, expected)
+        result = viewer.analyze(samples, rate)
+        self.assertEqual(result['duration'], 1)
+        self.assertEqual(len(result['levels']), 100)
+        self.assertGreater(result['peak_db'], result['rms_db'])
+        self.assertTrue(result['spectrum'])
+
+    def test_active_wav_with_stale_header(self):
+        path=self.root/(STEM+'.wav')
+        with path.open('r+b') as f:
+            f.seek(40);f.write((320).to_bytes(4,'little'))
+        samples, rate = viewer.pcm_read(path, 16000, 32000)
+        self.assertEqual(len(samples), rate)
+
+    def test_conversation_and_partial_jsonl(self):
+        with (self.root/(STEM+'.jsonl')).open('a') as f:f.write('{"unfinished"')
+        result=viewer.describe(STEM, viewer.timeline(STEM))
+        self.assertEqual(len(result['turns']),1)
+        self.assertEqual(result['turns'][0]['user'],'How does the microphone sound?')
+        self.assertIn('synthetic reply',result['turns'][0]['assistant'])
+
+    def test_path_traversal_and_symlink_rejected(self):
+        with self.assertRaises(web.HTTPNotFound):viewer.recording_path('../secrets','')
+        (self.root/('input-'+'b'*32+'.jsonl')).symlink_to(self.root/(STEM+'.jsonl'))
+        with self.assertRaises(web.HTTPNotFound):viewer.timeline('input-'+'b'*32)
+
+
+class AuthTests(unittest.IsolatedAsyncioTestCase):
+    async def asyncSetUp(self):
+        self.status={'auth_enabled': True,'logged_in':False}
+        async def status(request):
+            self.cookie=request.headers.get('Cookie')
+            return web.json_response(self.status)
+        app=web.Application();app.router.add_get('/api/auth/status',status)
+        self.webui=TestServer(app);await self.webui.start_server()
+        self.p=patch.object(viewer,'WEBUI',str(self.webui.make_url('')).rstrip('/'));self.p.start()
+        self.client=TestClient(TestServer(viewer.create_app()));await self.client.start_server()
+
+    async def asyncTearDown(self):
+        await self.client.close();await self.webui.close();self.p.stop()
+
+    async def test_every_data_route_requires_webui_session(self):
+        for path in ['/api/recordings',f'/api/recordings/{STEM}',f'/api/recordings/{STEM}/events',f'/api/recordings/{STEM}/audio?start=0&end=1000']:
+            response=await self.client.get(path)
+            self.assertEqual(response.status,401)
+
+    async def test_cookie_validation_and_fail_closed(self):
+        self.status['logged_in']=True
+        response=await self.client.get('/api/recordings',headers={'Cookie':'hermes_session=test'})
+        self.assertEqual(response.status,200)
+        self.assertEqual(self.cookie,'hermes_session=test')
+        self.assertEqual(response.headers['Cache-Control'],'no-store')
+        self.status['auth_enabled']=False
+        response=await self.client.get('/api/recordings')
+        self.assertEqual(response.status,401)
+
+    async def test_authenticated_clip_and_analysis(self):
+        self.status['logged_in']=True
+        with tempfile.TemporaryDirectory() as folder, patch.object(viewer,'ROOT',Path(folder)):
+            start=fixture(Path(folder))
+            url=f'/api/recordings/{STEM}/audio?direction=input&start={start+1000}&end={start+2000}'
+            response=await self.client.get(url)
+            self.assertEqual(response.status,200)
+            with wave.open(io.BytesIO(await response.read())) as wav:
+                self.assertEqual(wav.getnframes(),16000)
+            response=await self.client.get(url+'&view=analysis')
+            self.assertEqual((await response.json())['duration'],1)
+            response=await self.client.get(url.replace('direction=input','direction=bad'))
+            self.assertEqual(response.status,400)

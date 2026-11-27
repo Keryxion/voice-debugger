@@ -1,0 +1,81 @@
+# Voice debugger
+
+A read-only conversation and audio inspector for Hermes machines.
+
+Select a recording to see conversation bubbles with microphone and reply playback, spectrograms,
+10 ms RMS/peak graphs, and clipping percentages. Click a graph to seek. Expand **Microphone during
+this reply** to compare echo against reply audio. The microphone window also covers idle audio or
+connections with no transcripts. Expand the JSONL timeline for the original events.
+
+## Authentication
+
+Uses the existing Hermes WebUI login. Already signed into `/ui/`? The same session cookie works
+here. Otherwise enter the WebUI password in the viewer or sign in at `/ui/login` and return.
+Each data request validates the cookie with the loopback WebUI `/api/auth/status` endpoint.
+The viewer stores no passwords or accounts. If WebUI authentication is unavailable or disabled,
+access is denied. Recording files and text require authentication; no recordings go in Git.
+
+## Run
+
+Python 3.11+:
+
+```sh
+python -m venv .venv
+.venv/bin/pip install -r requirements.txt
+RECORDINGS_DIR="$HOME/.hermes/logs/converse-recordings" .venv/bin/python server.py
+```
+
+Listens only on `127.0.0.1:8793`. `WEBUI_URL` defaults to `http://127.0.0.1:8787` and `PORT` to 8793.
+Traefik strips `/voice-debugger` before forwarding. Frontend assets are local, without a CDN or build.
+Enable capture in hermes-converse separately with `HERMES_VOICE_DEBUG=1` and
+`HERMES_CONVERSE_SERVER_RECORDING=1` in the gateway service environment, then restart that service.
+
+## Deployment
+
+The service uses the local Hermes Python environment (aiohttp and numpy).
+Copy the checkout to `~/voice-debugger`, then on the Hermes machine:
+
+```sh
+install -m 644 deploy/voice-debugger.service ~/.config/systemd/user/voice-debugger.service
+systemctl --user daemon-reload
+systemctl --user enable --now voice-debugger
+sudo install -m 644 deploy/traefik.yml /etc/traefik/dyn/voice-debugger.yml
+```
+
+Traefik watches its dynamic directory. No gateway restart is needed for the viewer.
+To update, copy the latest checkout to the same directory and run
+`systemctl --user restart voice-debugger`.
+To remove, delete only `/etc/traefik/dyn/voice-debugger.yml` and disable the user service.
+
+## Interpretation
+
+- Expects the three-file hermes-converse format: `input-<id>.wav`, `input-<id>-output.wav`,
+  and `input-<id>.jsonl`. IDs are 32 hexadecimal characters. Live/incomplete final JSONL lines
+  are tolerated, as are WAV headers that have not been finalized yet.
+- Turns are grouped by `turn_id`; transcripts come from recorded server frames. A client that
+  did not request transcripts still gets audio cards when reply frames exist. Text is not
+  reconstructed through a second transcription service.
+- The user card is microphone **context** before the reply, rather than a claimed precise VAD
+  boundary. It can include silence and earlier playback. Long idle periods are limited to the
+  last 120 seconds. Use the microphone window to inspect another section of the recording.
+- Clips are limited to 120 seconds per request. Times above the graphs refer to wall-clock
+  recording time; the playback axis follows the concatenated PCM samples. Missing packets and
+  wall-clock gaps are visible in JSONL, and are not filled with synthetic silence.
+- Reply timestamps are server chunk times, not measured speaker playback. The microphone is
+  the signal received from the client, after any device processing; it is not pre-AEC capture.
+- Spectrogram: Hann-windowed 512-point FFT, linear frequency axis, −100 to 0 dBFS color scale
+  (dark to bright), at most about 700 time columns. RMS/peak are calculated every 10 ms from PCM.
+  Clipping counts absolute sample values at or above 0.999 full scale.
+- Files remain subject to the recorder's retention rules. Refresh the sidebar for new recordings;
+  reselect a recording to update a connection still being captured.
+
+## Verification
+
+```sh
+python -m unittest discover -s tests -v
+node --check static/app.js
+```
+
+For a **local synthetic-only** browser preview: `python tests/demo.py`, then open
+`http://127.0.0.1:18793`. This runs a test WebUI status stub and generated tones in a temporary
+directory; it is not a production authentication mode and must not be deployed as the service.
