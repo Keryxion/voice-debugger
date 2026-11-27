@@ -13,13 +13,16 @@ function notice(text){$('#notice').textContent=text;}
 let refreshing=false;
 function recordingURL(id, replace=false){
  const url=new URL(location.href);
- if(id)url.searchParams.set('recording',id);else url.searchParams.delete('recording');
+ url.pathname=new URL(id?`recordings/${id}`:'./',document.baseURI).pathname;
+ url.searchParams.delete('recording');
  if(url.href!==location.href)history[replace?'replaceState':'pushState'](null,'',url);
 }
 async function openRecordingURL(){
- const id=new URL(location.href).searchParams.get('recording');
+ const path=location.pathname.slice(new URL(document.baseURI).pathname.length);
+ const id=path.startsWith('recordings/')?path.slice('recordings/'.length):new URL(location.href).searchParams.get('recording');
  if(!id){clearSelection(false);renderList();return;}
  await select(id,false);
+ if(current?.id===id)recordingURL(id,true);
 }
 function clearSelection(updateURL=true){
  if(updateURL)recordingURL(null,true);

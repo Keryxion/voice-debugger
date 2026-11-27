@@ -200,3 +200,15 @@ class AuthTests(unittest.IsolatedAsyncioTestCase):
             self.assertTrue((Path(folder)/'deleted'/(STEM+'.wav')).is_symlink())
             response=await self.client.delete('/api/recordings/not-a-recording',headers={'X-Requested-With':'XMLHttpRequest'})
             self.assertEqual(response.status,404)
+
+    async def test_recording_page_and_proxy_prefix(self):
+        response=await self.client.get(f'/recordings/{STEM}')
+        self.assertEqual(response.status,200)
+        self.assertIn('<base href="/">',await response.text())
+        response=await self.client.get(f'/recordings/{STEM}',headers={'X-Forwarded-Prefix':'/voice-debugger'})
+        self.assertEqual(response.status,200)
+        self.assertIn('<base href="/voice-debugger/">',await response.text())
+        response=await self.client.get('/recordings/invalid')
+        self.assertEqual(response.status,404)
+        response=await self.client.get('/',headers={'X-Forwarded-Prefix':'//other.example'})
+        self.assertEqual(response.status,400)

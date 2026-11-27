@@ -325,8 +325,15 @@ async def lifecycle(app):
 
 
 async def index(request):
+    if request.match_info.get('stem') and not ID.fullmatch(request.match_info['stem']):
+        raise web.HTTPNotFound()
+    prefix = request.headers.get('X-Forwarded-Prefix', '').rstrip('/')
+    if prefix and (not prefix.startswith('/') or prefix.startswith('//')
+                   or any(c in prefix for c in ('?', '#', '..'))):
+        raise web.HTTPBadRequest()
     template = await asyncio.to_thread((STATIC / 'index.html').read_text)
-    return web.Response(text=template.replace('__WEBUI_PATH__', escape(WEBUI_PATH, quote=True)),
+    return web.Response(text=template.replace('__WEBUI_PATH__', escape(WEBUI_PATH, quote=True))
+                                      .replace('__BASE_PATH__', escape(prefix, quote=True)),
                         content_type='text/html')
 
 
@@ -339,6 +346,7 @@ def create_app():
     app.router.add_get('/api/recordings/{stem}/audio', audio)
     app.router.add_get('/api/recordings/{stem}/events', raw)
     app.router.add_get('/', index)
+    app.router.add_get('/recordings/{stem}', index)
     app.router.add_static('/static/', STATIC)
     return app
 
