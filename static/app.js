@@ -11,7 +11,18 @@ async function api(url, options) {
 }
 function notice(text){$('#notice').textContent=text;}
 let refreshing=false;
-function clearSelection(){
+function recordingURL(id, replace=false){
+ const url=new URL(location.href);
+ if(id)url.searchParams.set('recording',id);else url.searchParams.delete('recording');
+ if(url.href!==location.href)history[replace?'replaceState':'pushState'](null,'',url);
+}
+async function openRecordingURL(){
+ const id=new URL(location.href).searchParams.get('recording');
+ if(!id){clearSelection(false);renderList();return;}
+ await select(id,false);
+}
+function clearSelection(updateURL=true){
+ if(updateURL)recordingURL(null,true);
  ++generation;current=null;resizeObservers.forEach(o=>o.disconnect());resizeObservers=[];observer.disconnect();
  document.querySelectorAll('audio').forEach(a=>{a.pause();a.removeAttribute('src');a.load();});
  $('#conversation').replaceChildren();$('#window-audio').replaceChildren();$('#events').textContent='';
@@ -44,10 +55,11 @@ function renderList(){
   if(list.children[i]!==b)list.insertBefore(b,list.children[i]||null);
  });
 }
-async function select(id){
+async function select(id, updateURL=true){
+ if(!/^input-[a-f0-9]{32}$/.test(id)){clearSelection(false);notice('Invalid recording link.');return;}
  const gen=++generation;resizeObservers.forEach(o=>o.disconnect());resizeObservers=[];observer.disconnect();document.querySelectorAll('audio').forEach(a=>a.pause());notice('Loading interaction…');
  try{
-  const r=await api(`api/recordings/${id}`);if(gen!==generation)return;current=r;renderList();$('#workspace').hidden=false;$('#empty').hidden=true;$('#events').textContent='';$('#window-audio').replaceChildren();
+  const r=await api(`api/recordings/${id}`);if(gen!==generation)return;current=r;if(updateURL)recordingURL(id);renderList();$('#workspace').hidden=false;$('#empty').hidden=true;$('#events').textContent='';$('#window-audio').replaceChildren();
   $('#title').textContent=r.device;$('#subtitle').textContent=`${date(r.start)} · ${r.session_id || r.id}`;
   const info=$('#summary');info.replaceChildren();
   for(const [label,value] of [['Exchanges',r.turns.length],['Microphone',`${r.rate/1000} kHz`],['Reply',`${r.output_rate/1000} kHz`],['Detector',r.vad||'Unknown'],['Duration',seconds((r.end-r.start)/1000)]]){const d=node('div');d.append(node('small','',label),node('strong','',value));info.append(d);}
@@ -71,7 +83,7 @@ async function select(id){
   }
   if(!r.turns.length){conversation.append(node('p','helper','No conversation turns have been recorded in this connection yet. Use the microphone window above to inspect any captured audio.'));}
   notice('');
- }catch(e){notice(e.message);}
+ }catch(e){if(gen===generation){clearSelection(false);renderList();notice(e.message);}}
 }
 function bubble(role,text,t,id,interrupted=false){
  const b=node('article',`bubble ${role}`),identity=node('div','identity');identity.append(node('strong','',role==='user'?'Microphone / You':`Assistant${interrupted?' · interrupted':''}`),node('time','',date(t)));b.append(identity);if(text)b.append(node('div','text',text));b.title=`Turn ${id}`;return b;
@@ -108,7 +120,7 @@ function plot(panel,cls,top,bottom){const wrap=node('div',`plot-wrap ${cls}`),ca
 function size(canvas){const ratio=window.devicePixelRatio||1;canvas.width=Math.max(1,Math.round(canvas.clientWidth*ratio));canvas.height=Math.max(1,Math.round(canvas.clientHeight*ratio));return canvas.getContext('2d', {willReadFrequently:true});}
 function drawLevels(canvas,data){const ctx=size(canvas),w=canvas.width,h=canvas.height;ctx.fillStyle='#10151c';ctx.fillRect(0,0,w,h);ctx.strokeStyle='#27313e';ctx.lineWidth=1;for(let d=0;d<=100;d+=20){ctx.beginPath();ctx.moveTo(0,d/100*h);ctx.lineTo(w,d/100*h);ctx.stroke();}for(const [index,color] of [[2,'#bba5ff'],[1,'#77e2c4']]){ctx.beginPath();ctx.strokeStyle=color;ctx.lineWidth=1.5*(window.devicePixelRatio||1);data.levels.forEach((p,i)=>{const x=p[0]/data.duration*w,y=Math.min(100,-p[index])/100*h;i?ctx.lineTo(x,y):ctx.moveTo(x,y);});ctx.stroke();}}
 function drawSpectrogram(canvas,data){const ctx=size(canvas),cols=data.spectrum.length,bins=data.fft_size/2+1;const tmp=document.createElement('canvas');tmp.width=cols;tmp.height=bins;const t=tmp.getContext('2d'),img=t.createImageData(cols,bins);for(let x=0;x<cols;x++)for(let b=0;b<bins;b++){const v=data.spectrum[x][b]/255,i=((bins-1-b)*cols+x)*4;img.data[i]=Math.round(12+Math.max(0,v-.4)*390);img.data[i+1]=Math.round(17+v*v*215);img.data[i+2]=Math.round(30+Math.sin(v*Math.PI)*150);img.data[i+3]=255;}t.putImageData(img,0,0);ctx.drawImage(tmp,0,0,canvas.width,canvas.height);}
-$('#refresh').onclick=()=>refresh();$('#filter').oninput=renderList;$('#check-login').onclick=()=>refresh();
+$('#refresh').onclick=()=>refresh();$('#filter').oninput=renderList;$('#check-login').onclick=async()=>{await refresh();await openRecordingURL();};
 $('#delete-recording').onclick=async()=>{
  if(!current)return;
  const target=current;
@@ -126,7 +138,8 @@ async function liveUpdates(){
 }
 document.addEventListener('visibilitychange',()=>{if(!document.hidden)refresh(true);});
 setTimeout(liveUpdates,2000);
-$('#login-form').onsubmit=async e=>{e.preventDefault();const form=e.target;const button=form.querySelector('button');button.disabled=true;$('#login-error').textContent='';try{const res=await fetch(`${webuiPath}/api/auth/login`,{method:'POST',headers:{'Content-Type':'application/json'},body:JSON.stringify({password:form.password.value})});if(!res.ok)throw Error(res.status===429?'Too many attempts. Try again in a minute.':'Invalid WebUI password.');form.reset();await refresh();}catch(err){$('#login-error').textContent=err.message;}finally{button.disabled=false;}};
+$('#login-form').onsubmit=async e=>{e.preventDefault();const form=e.target;const button=form.querySelector('button');button.disabled=true;$('#login-error').textContent='';try{const res=await fetch(`${webuiPath}/api/auth/login`,{method:'POST',headers:{'Content-Type':'application/json'},body:JSON.stringify({password:form.password.value})});if(!res.ok)throw Error(res.status===429?'Too many attempts. Try again in a minute.':'Invalid WebUI password.');form.reset();await refresh();await openRecordingURL();}catch(err){$('#login-error').textContent=err.message;}finally{button.disabled=false;}};
 $('#window-form').onsubmit=e=>{e.preventDefault();if(!current)return;const start=current.start+Number($('#window-start').value)*1000,end=start+Math.min(120,Number($('#window-length').value))*1000;$('#window-audio').replaceChildren(audioPanel(current,'input',start,end,'Microphone inspection',generation));};
 $('#load-events').onclick=async()=>{if(!current)return;try{$('#events').textContent=(await api(`api/recordings/${current.id}/events`)).map(e=>JSON.stringify(e)).join('\n');}catch(e){notice(e.message);}};
-refresh();
+window.addEventListener('popstate',openRecordingURL);
+refresh().then(openRecordingURL);

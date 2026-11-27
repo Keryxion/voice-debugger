@@ -2,6 +2,10 @@
 
 A conversation and audio inspector for Hermes machines.
 
+Selecting a recording updates the address bar to `?recording=input-<id>`. Copy that URL to
+open the same recording directly, including after signing in. Browser Back and Forward follow
+recording selections. Shared links require the existing WebUI login.
+
 Select a recording to see conversation bubbles with microphone and reply playback, spectrograms,
 10 ms RMS/peak graphs, and clipping percentages. Click a graph to seek. Expand **Microphone during
 this reply** to compare echo against reply audio. The microphone window also covers idle audio or
