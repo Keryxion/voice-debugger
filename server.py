@@ -222,7 +222,23 @@ async def audio(request):
             wav.setnchannels(1); wav.setsampwidth(2); wav.setframerate(rate)
             wav.writeframes(samples.tobytes())
         return buffer.getvalue()
-    return web.Response(body=await asyncio.to_thread(encode), content_type='audio/wav')
+    body = await asyncio.to_thread(encode)
+    headers = {'Accept-Ranges': 'bytes'}
+    if requested := request.headers.get('Range'):
+        match = re.fullmatch(r'bytes=(\d*)-(\d*)', requested)
+        if not match or not any(match.groups()):
+            raise web.HTTPRequestRangeNotSatisfiable(headers={'Content-Range': f'bytes */{len(body)}'})
+        first, last = match.groups()
+        if first:
+            first = int(first)
+            last = min(int(last), len(body)-1) if last else len(body)-1
+        else:
+            first, last = max(0, len(body)-int(last)), len(body)-1
+        if first > last or first >= len(body):
+            raise web.HTTPRequestRangeNotSatisfiable(headers={'Content-Range': f'bytes */{len(body)}'})
+        headers['Content-Range'] = f'bytes {first}-{last}/{len(body)}'
+        return web.Response(body=body[first:last+1], status=206, headers=headers, content_type='audio/wav')
+    return web.Response(body=body, headers=headers, content_type='audio/wav')
 
 
 async def raw(request):

@@ -120,6 +120,12 @@ class AuthTests(unittest.IsolatedAsyncioTestCase):
             self.assertEqual(response.status,200)
             with wave.open(io.BytesIO(await response.read())) as wav:
                 self.assertEqual(wav.getnframes(),16000)
+            response=await self.client.get(url,headers={'Range':'bytes=100-199'})
+            self.assertEqual(response.status,206)
+            self.assertEqual(len(await response.read()),100)
+            self.assertEqual(response.headers['Content-Range'],'bytes 100-199/32044')
+            response=await self.client.get(url,headers={'Range':'bytes=999999-'})
+            self.assertEqual(response.status,416)
             response=await self.client.get(url+'&view=analysis')
             self.assertEqual((await response.json())['duration'],1)
             response=await self.client.get(url.replace('direction=input','direction=bad'))
