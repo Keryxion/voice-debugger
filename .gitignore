@@ -1,0 +1,9 @@
+.venv/
+__pycache__/
+.pytest_cache/
+.playwright-cli/
+*.wav
+*.jsonl
+
+# Synthetic examples from the public recording specification.
+!tests/fixtures/*.jsonl
