@@ -1,4 +1,4 @@
-"""Read-only interaction viewer. Authentication is delegated to the local Hermes WebUI."""
+"""Interaction viewer. Authentication is delegated to the local Hermes WebUI."""
 import asyncio
 import io
 from html import escape
@@ -236,6 +236,40 @@ async def sessions(request):
     return web.json_response(await asyncio.to_thread(list_recordings))
 
 
+def delete_recording(stem):
+    if not ID.fullmatch(stem):
+        raise web.HTTPNotFound()
+    try:
+        directory = os.open(ROOT, os.O_RDONLY | os.O_DIRECTORY | os.O_NOFOLLOW)
+    except FileNotFoundError:
+        return
+    try:
+        try:
+            os.mkdir('deleted', mode=0o700, dir_fd=directory)
+        except FileExistsError:
+            pass
+        deleted = os.open('deleted', os.O_RDONLY | os.O_DIRECTORY | os.O_NOFOLLOW, dir_fd=directory)
+        try:
+            for suffix in ('.jsonl', '.wav', '-output.wav'):
+                name = stem + suffix
+                try:
+                    os.rename(name, name, src_dir_fd=directory, dst_dir_fd=deleted)
+                except FileNotFoundError:
+                    pass
+        finally:
+            os.close(deleted)
+    finally:
+        os.close(directory)
+
+
+async def delete(request):
+    # A custom header forces cross-origin browser requests through CORS preflight.
+    if request.headers.get('X-Requested-With') != 'XMLHttpRequest':
+        raise web.HTTPForbidden()
+    await asyncio.to_thread(delete_recording, request.match_info['stem'])
+    return web.json_response({'deleted': True})
+
+
 async def detail(request):
     stem = request.match_info['stem']
     return web.json_response(await asyncio.to_thread(lambda: describe(stem, timeline(stem))))
@@ -301,6 +335,7 @@ def create_app():
     app.cleanup_ctx.append(lifecycle)
     app.router.add_get('/api/recordings', sessions)
     app.router.add_get('/api/recordings/{stem}', detail)
+    app.router.add_delete('/api/recordings/{stem}', delete)
     app.router.add_get('/api/recordings/{stem}/audio', audio)
     app.router.add_get('/api/recordings/{stem}/events', raw)
     app.router.add_get('/', index)

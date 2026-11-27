@@ -165,3 +165,38 @@ class AuthTests(unittest.IsolatedAsyncioTestCase):
             self.assertEqual((await response.json())['duration'],1)
             response=await self.client.get(url.replace('direction=input','direction=bad'))
             self.assertEqual(response.status,400)
+
+    async def test_delete_requires_login_and_same_origin_request_header(self):
+        url=f'/api/recordings/{STEM}'
+        with tempfile.TemporaryDirectory() as folder, patch.object(viewer,'ROOT',Path(folder)):
+            fixture(Path(folder))
+            response=await self.client.delete(url,headers={'X-Requested-With':'XMLHttpRequest'})
+            self.assertEqual(response.status,401)
+            self.status['logged_in']=True
+            response=await self.client.delete(url)
+            self.assertEqual(response.status,403)
+            self.assertEqual(len(list(Path(folder).iterdir())),3)
+            other=Path(folder)/'input-unrelated.wav'
+            other.write_bytes(b'keep')
+            response=await self.client.delete(url,headers={'X-Requested-With':'XMLHttpRequest'})
+            self.assertEqual(response.status,200)
+            self.assertEqual({p.name for p in Path(folder).iterdir()},{other.name,'deleted'})
+            self.assertEqual(len(list((Path(folder)/'deleted').iterdir())),3)
+            response=await self.client.delete(url,headers={'X-Requested-With':'XMLHttpRequest'})
+            self.assertEqual(response.status,200)
+
+    async def test_delete_moves_symlink_without_following_it(self):
+        self.status['logged_in']=True
+        with tempfile.TemporaryDirectory() as folder, tempfile.TemporaryDirectory() as outside, patch.object(viewer,'ROOT',Path(folder)):
+            fixture(Path(folder))
+            external=Path(outside)/'private.txt'
+            external.write_text('keep')
+            path=Path(folder)/(STEM+'.wav')
+            path.unlink();path.symlink_to(external)
+            response=await self.client.delete(f'/api/recordings/{STEM}',headers={'X-Requested-With':'XMLHttpRequest'})
+            self.assertEqual(response.status,200)
+            self.assertEqual(external.read_text(),'keep')
+            self.assertEqual({p.name for p in Path(folder).iterdir()},{'deleted'})
+            self.assertTrue((Path(folder)/'deleted'/(STEM+'.wav')).is_symlink())
+            response=await self.client.delete('/api/recordings/not-a-recording',headers={'X-Requested-With':'XMLHttpRequest'})
+            self.assertEqual(response.status,404)

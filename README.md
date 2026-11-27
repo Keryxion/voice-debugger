@@ -1,11 +1,16 @@
 # Voice debugger
 
-A read-only conversation and audio inspector for Hermes machines.
+A conversation and audio inspector for Hermes machines.
 
 Select a recording to see conversation bubbles with microphone and reply playback, spectrograms,
 10 ms RMS/peak graphs, and clipping percentages. Click a graph to seek. Expand **Microphone during
 this reply** to compare echo against reply audio. The microphone window also covers idle audio or
 connections with no transcripts. Expand the JSONL timeline for the original events.
+
+The sidebar updates every two seconds while the page is visible. Select a recording and use
+**Delete recording** to move its microphone WAV, reply WAV and JSONL into a private
+`deleted/` folder inside the recording directory, removing the set from the viewer immediately
+without a confirmation dialog. Deletion requires the same WebUI login as viewing. An active recorder opens a fresh set on its next event.
 
 ## Authentication
 
@@ -47,7 +52,9 @@ systemctl --user enable --now voice-debugger
 ```
 
 The service uses the current user's Hermes home. For a custom home or recording location, set
-`HERMES_HOME` or `RECORDINGS_DIR` in a systemd service override. Set `WEBUI_URL` when the local
+`HERMES_HOME` or `RECORDINGS_DIR` in a systemd service override, and add that recording
+directory's parent to `ReadWritePaths` so deletion is permitted even if the recording
+directory is removed and recreated. Set `WEBUI_URL` when the local
 WebUI listens on another address. Set `WEBUI_PATH` when its same-origin browser mount differs
 from `/ui` (use `/` for a root mount).
 
@@ -84,7 +91,7 @@ To remove, delete the viewer's Traefik configuration and disable the user servic
 - Spectrogram: Hann-windowed 512-point FFT, linear frequency axis, −100 to 0 dBFS color scale
   (dark to bright), at most about 700 time columns. RMS/peak are calculated every 10 ms from PCM.
   Clipping counts absolute sample values at or above 0.999 full scale.
-- Files remain subject to the recorder's retention rules. Refresh the sidebar for new recordings;
+- Files remain subject to the recorder's retention rules. The sidebar updates automatically;
   reselect a recording to update a connection still being captured.
 
 ## Verification

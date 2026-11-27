@@ -5,20 +5,44 @@ const date = ms => new Date(ms).toLocaleString(undefined, {month:'short',day:'nu
 let resizeObservers=[];
 const seconds = n => `${Math.max(0,n).toFixed(1)}s`;
 function node(tag, cls, text) { const el=document.createElement(tag);if(cls)el.className=cls;if(text!==undefined)el.textContent=text;return el; }
-async function api(url) {
- const res=await fetch(url); if(res.status===401){$('#login').hidden=false;$('#workspace').hidden=true;$('#empty').hidden=true;throw Error('Sign in to view recordings.');}
+async function api(url, options) {
+ const res=await fetch(url, options); if(res.status===401){$('#login').hidden=false;$('#workspace').hidden=true;$('#empty').hidden=true;throw Error('Sign in to view recordings.');}
  if(!res.ok)throw Error(await res.text());return res.json();
 }
 function notice(text){$('#notice').textContent=text;}
-async function refresh(){
- try{recordings=await api('api/recordings');$('#login').hidden=true;renderList();notice(recordings.length?'':'No recordings yet. Enable server recording and connect a microphone.');}
- catch(e){notice(e.message);}
+let refreshing=false;
+function clearSelection(){
+ ++generation;current=null;resizeObservers.forEach(o=>o.disconnect());resizeObservers=[];observer.disconnect();
+ document.querySelectorAll('audio').forEach(a=>{a.pause();a.removeAttribute('src');a.load();});
+ $('#conversation').replaceChildren();$('#window-audio').replaceChildren();$('#events').textContent='';
+ $('#workspace').hidden=true;$('#empty').hidden=false;$('#title').textContent='Listen closer.';
+ $('#subtitle').textContent='Conversation, microphone signal, and reply audio in one place.';
+}
+async function refresh(quiet=false){
+ if(refreshing)return;refreshing=true;
+ try{
+  const next=await api('api/recordings');$('#login').hidden=true;
+  if(JSON.stringify(next)!==JSON.stringify(recordings)){recordings=next;renderList();}
+  if(current&&!recordings.some(r=>r.id===current.id)){clearSelection();renderList();}
+  if(!quiet)notice(recordings.length?'':'No recordings yet. Enable server recording and connect a microphone.');
+ }
+ catch(e){if(!quiet)notice(e.message);}
+ finally{refreshing=false;}
 }
 function renderList(){
- const list=$('#sessions');list.replaceChildren();const filter=$('#filter').value.toLowerCase();
- for(const r of recordings.filter(r=>`${r.device} ${r.session_id} ${r.id}`.toLowerCase().includes(filter))){
-  const b=node('button',`session${current?.id===r.id?' active':''}`);b.append(node('strong','',r.device),node('small','',date(r.start)),node('small','',`${r.turn_count} exchanges · ${seconds((r.end-r.start)/1000)}`));b.onclick=()=>select(r.id);list.append(b);
- }
+ const list=$('#sessions'),filter=$('#filter').value.toLowerCase();
+ const existing=new Map([...list.children].map(b=>[b.dataset.id,b]));
+ const visible=recordings.filter(r=>`${r.device} ${r.session_id} ${r.id}`.toLowerCase().includes(filter));
+ const ids=new Set(visible.map(r=>r.id));
+ for(const b of [...list.children])if(!ids.has(b.dataset.id))b.remove();
+ visible.forEach((r,i)=>{
+  let b=existing.get(r.id);
+  if(!b){b=node('button','session');b.dataset.id=r.id;b.append(node('strong'),node('small'),node('small'));b.onclick=()=>select(r.id);}
+  b.classList.toggle('active',current?.id===r.id);
+  const texts=[r.device,date(r.start),`${r.turn_count} exchanges · ${seconds((r.end-r.start)/1000)}`];
+  texts.forEach((text,j)=>{if(b.children[j].textContent!==text)b.children[j].textContent=text;});
+  if(list.children[i]!==b)list.insertBefore(b,list.children[i]||null);
+ });
 }
 async function select(id){
  const gen=++generation;resizeObservers.forEach(o=>o.disconnect());resizeObservers=[];observer.disconnect();document.querySelectorAll('audio').forEach(a=>a.pause());notice('Loading interaction…');
@@ -84,7 +108,24 @@ function plot(panel,cls,top,bottom){const wrap=node('div',`plot-wrap ${cls}`),ca
 function size(canvas){const ratio=window.devicePixelRatio||1;canvas.width=Math.max(1,Math.round(canvas.clientWidth*ratio));canvas.height=Math.max(1,Math.round(canvas.clientHeight*ratio));return canvas.getContext('2d', {willReadFrequently:true});}
 function drawLevels(canvas,data){const ctx=size(canvas),w=canvas.width,h=canvas.height;ctx.fillStyle='#10151c';ctx.fillRect(0,0,w,h);ctx.strokeStyle='#27313e';ctx.lineWidth=1;for(let d=0;d<=100;d+=20){ctx.beginPath();ctx.moveTo(0,d/100*h);ctx.lineTo(w,d/100*h);ctx.stroke();}for(const [index,color] of [[2,'#bba5ff'],[1,'#77e2c4']]){ctx.beginPath();ctx.strokeStyle=color;ctx.lineWidth=1.5*(window.devicePixelRatio||1);data.levels.forEach((p,i)=>{const x=p[0]/data.duration*w,y=Math.min(100,-p[index])/100*h;i?ctx.lineTo(x,y):ctx.moveTo(x,y);});ctx.stroke();}}
 function drawSpectrogram(canvas,data){const ctx=size(canvas),cols=data.spectrum.length,bins=data.fft_size/2+1;const tmp=document.createElement('canvas');tmp.width=cols;tmp.height=bins;const t=tmp.getContext('2d'),img=t.createImageData(cols,bins);for(let x=0;x<cols;x++)for(let b=0;b<bins;b++){const v=data.spectrum[x][b]/255,i=((bins-1-b)*cols+x)*4;img.data[i]=Math.round(12+Math.max(0,v-.4)*390);img.data[i+1]=Math.round(17+v*v*215);img.data[i+2]=Math.round(30+Math.sin(v*Math.PI)*150);img.data[i+3]=255;}t.putImageData(img,0,0);ctx.drawImage(tmp,0,0,canvas.width,canvas.height);}
-$('#refresh').onclick=refresh;$('#filter').oninput=renderList;$('#check-login').onclick=refresh;
+$('#refresh').onclick=()=>refresh();$('#filter').oninput=renderList;$('#check-login').onclick=()=>refresh();
+$('#delete-recording').onclick=async()=>{
+ if(!current)return;
+ const target=current;
+ const button=$('#delete-recording');button.disabled=true;
+ try{
+  await api(`api/recordings/${target.id}`,{method:'DELETE',headers:{'X-Requested-With':'XMLHttpRequest'}});
+  if(current?.id===target.id)clearSelection();
+  recordings=recordings.filter(r=>r.id!==target.id);renderList();notice('Recording deleted.');
+  await refresh(true);
+ }catch(e){notice(e.message);}finally{button.disabled=false;}
+};
+async function liveUpdates(){
+ if(!document.hidden)await refresh(true);
+ setTimeout(liveUpdates,2000);
+}
+document.addEventListener('visibilitychange',()=>{if(!document.hidden)refresh(true);});
+setTimeout(liveUpdates,2000);
 $('#login-form').onsubmit=async e=>{e.preventDefault();const form=e.target;const button=form.querySelector('button');button.disabled=true;$('#login-error').textContent='';try{const res=await fetch(`${webuiPath}/api/auth/login`,{method:'POST',headers:{'Content-Type':'application/json'},body:JSON.stringify({password:form.password.value})});if(!res.ok)throw Error(res.status===429?'Too many attempts. Try again in a minute.':'Invalid WebUI password.');form.reset();await refresh();}catch(err){$('#login-error').textContent=err.message;}finally{button.disabled=false;}};
 $('#window-form').onsubmit=e=>{e.preventDefault();if(!current)return;const start=current.start+Number($('#window-start').value)*1000,end=start+Math.min(120,Number($('#window-length').value))*1000;$('#window-audio').replaceChildren(audioPanel(current,'input',start,end,'Microphone inspection',generation));};
 $('#load-events').onclick=async()=>{if(!current)return;try{$('#events').textContent=(await api(`api/recordings/${current.id}/events`)).map(e=>JSON.stringify(e)).join('\n');}catch(e){notice(e.message);}};
