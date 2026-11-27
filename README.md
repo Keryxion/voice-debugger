@@ -12,7 +12,8 @@ this reply** to compare echo against reply audio. The microphone window also cov
 connections with no transcripts. Expand the JSONL timeline for the original events.
 
 Wake arbitration lists candidate confidence, volume and detection time, with the winner and
-ranking input that decided the election. Capture diagnostics show VAD acceptance/rejection,
+ranking input that decided the election. Volume-led elections also show raw dBFS, the configured
+per-device correction, adjusted dBFS, confidence bonus and final composite score. Capture diagnostics show VAD acceptance/rejection,
 endpointing and STT start/skip/error/completion even when there are no conversation frames.
 Activations without turns still have microphone playback and graphs. Recorder overflow is
 shown as an incomplete capture, rather than implying the server rejected speech.

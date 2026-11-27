@@ -98,10 +98,11 @@ function renderDiagnostics(r,gen){
    const box=node('div','inspector');
    box.append(node('p','helper',`${election.source}${election.policy?` · ${election.policy}`:''}${election.window_ms!=null?` · ${election.window_ms} ms window`:''}${election.decided_by?` · Decided by ${election.decided_by}`:''}`));
    if(election.note)box.append(node('p','helper',election.note));
-   if(election.policy==='wake_signal')box.append(node('p','helper','Ranking: confidence, then volume, then detection time, then arrival order.'));
+   const scored=election.confidence_bonus_db!=null;
+   if(election.policy==='wake_signal')box.append(node('p','helper',scored?`Score = adjusted microphone dBFS + ${election.confidence_bonus_db} × confidence. Equal scores use detection time, then arrival. Missing volume uses confidence only after measured-volume claims.`:'Ranking: confidence, then volume, then detection time, then arrival order.'));
    const table=node('table','claims');
-   const head=node('tr');for(const text of ['Device','Confidence','Volume','Heard at','Arrival','Decision'])head.append(node('th','',text));table.append(head);
-   for(const c of election.claims||[]){const row=node('tr');for(const text of [c.device_name||c['session.id'],c['wake.confidence']?.toFixed(4)??'—',c['wake.volume']?.toFixed(5)??'—',c['wake.heard_at']?new Date(c['wake.heard_at']).toLocaleTimeString(undefined,{hour:'2-digit',minute:'2-digit',second:'2-digit',fractionalSecondDigits:3}):'—',c['claim.arrival']??'—',c['claim.outcome']])row.append(node('td','',text));table.append(row);}
+   const head=node('tr');for(const text of ['Device','Confidence','Volume',...(scored?['Level dBFS','Offset dB','Adjusted dBFS','Confidence dB','Score']:[]),'Heard at','Arrival','Decision'])head.append(node('th','',text));table.append(head);
+   for(const c of election.claims||[]){const row=node('tr');for(const text of [c.device_name||c['session.id'],c['wake.confidence']?.toFixed(4)??'—',c['wake.volume']?.toFixed(5)??'—',...(scored?['wake.volume_db','wake.volume_offset_db','wake.calibrated_volume_db','wake.confidence_bonus_db','wake.score'].map(key=>c[key]?.toFixed(2)??'—'):[]),c['wake.heard_at']?new Date(c['wake.heard_at']).toLocaleTimeString(undefined,{hour:'2-digit',minute:'2-digit',second:'2-digit',fractionalSecondDigits:3}):'—',c['claim.arrival']??'—',c['claim.outcome']])row.append(node('td','',text));table.append(row);}
    box.append(table);section.append(box);
   }
  }
