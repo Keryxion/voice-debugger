@@ -43,20 +43,54 @@ async function refresh(quiet=false){
  catch(e){if(!quiet)notice(e.message);}
  finally{refreshing=false;}
 }
+function recordingGroups(items){
+ const days=new Map();
+ const ordered=[...items].sort((a,b)=>(b.end||b.start)-(a.end||a.start)||b.start-a.start||a.id.localeCompare(b.id));
+ for(const r of ordered){
+  const d=new Date(r.end||r.start);
+  const day=`${d.getFullYear()}-${String(d.getMonth()+1).padStart(2,'0')}-${String(d.getDate()).padStart(2,'0')}`;
+  if(!days.has(day))days.set(day,{key:day,time:d.getTime(),devices:new Map()});
+  const devices=days.get(day).devices;
+  if(!devices.has(r.device))devices.set(r.device,[]);
+  devices.get(r.device).push(r);
+ }
+ return [...days.values()].map(day=>({...day,devices:[...day.devices].sort(([a],[b])=>a.localeCompare(b))}));
+}
 function renderList(){
  const list=$('#sessions'),filter=$('#filter').value.toLowerCase();
- const existing=new Map([...list.children].map(b=>[b.dataset.id,b]));
+ const existing=new Map([...list.querySelectorAll('.session')].map(b=>[b.dataset.id,b]));
  const visible=recordings.filter(r=>`${r.device} ${r.session_id} ${r.id}`.toLowerCase().includes(filter));
- const ids=new Set(visible.map(r=>r.id));
- for(const b of [...list.children])if(!ids.has(b.dataset.id))b.remove();
- visible.forEach((r,i)=>{
+ const retained=new Set();
+ const positions=new Map();
+ function place(parent,el){
+  const i=positions.get(parent)??(parent===list?0:1);
+  if(parent.children[i]!==el)parent.insertBefore(el,parent.children[i]||null);
+  positions.set(parent,i+1);
+ }
+ function group(parent,key,label,cls){
+  let el=[...parent.children].find(e=>e.dataset.group===key);
+  if(!el){el=node('details',cls);el.dataset.group=key;el.open=true;el.append(node('summary'));}
+  if(el.firstElementChild.textContent!==label)el.firstElementChild.textContent=label;
+  place(parent,el);retained.add(el);return el;
+ }
+ for(const day of recordingGroups(visible)){
+  const label=new Date(day.time).toLocaleDateString(undefined,{weekday:'short',year:'numeric',month:'short',day:'numeric'});
+  const dayEl=group(list,day.key,label,'session-day');
+  for(const [device,items] of day.devices){
+   const deviceEl=group(dayEl,device,`${device} · ${items.length}`,'session-device');
+   for(const r of items){
   let b=existing.get(r.id);
   if(!b){b=node('button','session');b.dataset.id=r.id;b.append(node('strong'),node('small'),node('small'));b.onclick=()=>select(r.id);}
   b.classList.toggle('active',current?.id===r.id);
-  const texts=[r.device,date(r.start),`${r.turn_count} exchanges · ${seconds((r.end-r.start)/1000)}`];
+  const texts=[`Last activity ${date(r.end||r.start)}`,`Started ${date(r.start)}`,`${r.turn_count} exchanges · ${seconds((r.end-r.start)/1000)}`];
   texts.forEach((text,j)=>{if(b.children[j].textContent!==text)b.children[j].textContent=text;});
-  if(list.children[i]!==b)list.insertBefore(b,list.children[i]||null);
- });
+   place(deviceEl,b);retained.add(b);
+   }
+  }
+ }
+ for(const el of list.querySelectorAll('details,.session'))if(!retained.has(el))el.remove();
+ if(!visible.length)list.replaceChildren(node('p','helper',recordings.length?'No matching recordings.':'No recordings yet.'));
+ else for(const el of list.querySelectorAll(':scope > .helper'))el.remove();
 }
 async function select(id, updateURL=true){
  if(!/^input-[a-f0-9]{32}$/.test(id)){clearSelection(false);notice('Invalid recording link.');return;}

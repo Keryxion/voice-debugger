@@ -35,6 +35,13 @@ timestamps and show this session's onset, endpoint and turn-result messages from
 `$HERMES_HOME/logs/gateway.log`. These are labeled as reconstructed comparisons or server-log
 observations; the original JSONL is not modified.
 
+The sidebar groups recordings by **day → device**, using the browser's local timezone.
+Days are newest first; devices are alphabetical; recordings within each device are ordered
+by most recent recorded event/audio, newest first. A recording appears once, under its last
+activity day, even if it started on an earlier day. Continuous idle audio also counts as activity.
+Day and device groups can be collapsed; refreshes preserve their open/closed state while they
+remain in the list. Filtering searches device names and session/recording IDs across all groups.
+
 The sidebar updates every two seconds while the page is visible. Select a recording and use
 **Delete recording** to move its microphone WAV, reply WAV and JSONL into a private
 `deleted/` folder inside the recording directory, removing the set from the viewer immediately
@@ -127,6 +134,7 @@ To remove, delete the viewer's Traefik configuration and disable the user servic
 ```sh
 python -m unittest discover -s tests -v
 node --check static/app.js
+node --test tests/test_sidebar.cjs
 ```
 
 For a **local synthetic-only** browser preview: `python tests/demo.py`, then open
