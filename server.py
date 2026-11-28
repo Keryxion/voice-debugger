@@ -1,6 +1,5 @@
 """Interaction viewer. Authentication is delegated to the local Hermes WebUI."""
 import asyncio
-from datetime import datetime
 import io
 from html import escape
 import json
@@ -40,7 +39,9 @@ def timeline(stem):
         with recording_path(stem, '.jsonl').open() as file:
             for line in file:
                 try:
-                    events.append(json.loads(line))
+                    value = json.loads(line)
+                    if isinstance(value, dict):
+                        events.append(value)
                 except ValueError:
                     continue  # The last line can still be in flight.
     except FileNotFoundError:
@@ -48,76 +49,68 @@ def timeline(stem):
     return events
 
 
+def frame_of(e):
+    frame = e.get('frame')
+    return frame if isinstance(frame, dict) else {}
+
+
 def stamp(e):
     return e.get('received_unix_ms', e.get('unix_ms', 0))
 
 
 def describe(stem, events):
-    meta = next((e for e in events if e.get('event') == 'recording_started'), {})
-    start = meta.get('unix_ms', 0)
-    end = max((stamp(e) for e in events), default=start)
-    turns = []
-    by_id = {}
-    boundary = start
-    diagnostic_turns = {e['frame'].get('turn_id') for e in events
-                        if e.get('event') == 'diagnostic' and e.get('frame', {}).get('type') == 'transcript'}
-    activation = None
+    meta = next(e for e in events if e.get('event') == 'recording_started')
+    start = meta['unix_ms']
+    ended = next((e for e in reversed(events) if e.get('event') == 'recording_ended'), None)
+    end = stamp(ended) if ended else max((stamp(e) for e in events), default=start)
+    captures = {e['frame']['capture_id']: e for e in events
+                if e.get('event') == 'diagnostic' and frame_of(e).get('type') == 'capture_started'}
+    turns = {}
     for e in events:
-        f = e.get('frame', {})
-        if e.get('event') == 'client' and f.get('type') == 'state' and f.get('state') == 'listening':
-            if f.get('turn_id') in by_id:
-                by_id[f['turn_id']]['playback_end'] = stamp(e)
-            else:
-                boundary = stamp(e)
-        if e.get('event') not in ('server', 'diagnostic'):
+        f = frame_of(e)
+        if e.get('event') != 'diagnostic' or f.get('type') != 'turn_started':
             continue
-        if f.get('type') == 'wake_grant':
-            activation = {'kind': 'wake_word', 'wake_word': f.get('wake_word'),
-                          'claim_id': f.get('claim_id'), 'time': stamp(e)}
-            boundary = stamp(e)
-
+        capture = captures.get(f.get('capture_id'))
+        turns[f['turn_id']] = {
+            'id': f['turn_id'], 'capture_id': f.get('capture_id'), 'source': f['source'],
+            'start': max(start, stamp(capture) - 1200) if capture else stamp(e),
+            'end': end, 'user_end': stamp(e), 'user': '', 'assistant': '',
+            'speaking': None, 'interrupted': False, 'activation': None, 'playback_end': None,
+            'outcome': None, 'next_action': None,
+        }
+    for e in events:
+        f = frame_of(e)
         kind, tid, t = f.get('type'), f.get('turn_id'), stamp(e)
-        if not tid or kind not in ('transcript', 'speaking', 'turn_done', 'interrupted', 'thinking'):
+        turn = turns.get(tid)
+        if e.get('event') == 'diagnostic' and kind == 'endpoint':
+            for candidate in turns.values():
+                if candidate['capture_id'] == f['capture_id']:
+                    candidate['user_end'] = t
+        if turn is None:
             continue
-        if tid not in by_id:
-            turn = {'id': tid, 'start': boundary, 'end': end, 'user': '', 'assistant': '', 'speaking': None, 'interrupted': False, 'activation': activation, 'playback_end': None}
-            turns.append(turn)
-            by_id[tid] = turn
-            activation = None
-            turn['user_end'] = t
-        turn = by_id[tid]
-        if kind == 'transcript':
-            if tid in diagnostic_turns and e.get('event') != 'diagnostic':
-                continue
-            if f.get('activation'):
-                turn['activation'] = f['activation']
-            role = f.get('role')
-            text = f.get('text')
-            if text and role == 'user':
-                turn['user'] = text
-                turn['user_end'] = t
-            elif text and role == 'assistant':
-                turn['assistant'] += text
-        elif kind == 'speaking' and turn['speaking'] is None:
-            turn['speaking'] = t
-        elif kind == 'interrupted':
-            turn['interrupted'] = True
-        elif kind == 'turn_done':
-            turn['end'] = t
-            boundary = t
-    for turn in turns:
-        if turn['speaking'] is None:
-            continue
-        cursor = turn['speaking']
-        for e in events:
-            t = stamp(e)
-            if (e.get('event') == 'audio' and e.get('direction') == 'output'
-                    and turn['speaking'] - 250 <= t <= turn['end']):
-                cursor = max(cursor, t) + e.get('samples', 0) * 1000 / meta.get('output_rate', 24000)
-        turn['playback_end'] = turn['playback_end'] or max(turn['end'], cursor)
-    return {'id': stem, 'session_id': meta.get('session_id'), 'device': meta.get('device_name') or 'Unnamed device',
-            'vad': meta.get('vad'), 'rate': meta.get('rate', 16000), 'output_rate': meta.get('output_rate', 24000),
-            'start': start, 'end': end, 'events': len(events), 'turns': turns}
+        if e.get('event') == 'diagnostic':
+            if kind == 'transcript':
+                text = f.get('text', '')
+                if f.get('role') == 'user':
+                    turn['user'] = text
+                    turn['activation'] = f.get('activation')
+                elif f.get('role') == 'assistant':
+                    turn['assistant'] += text
+            elif kind == 'turn_finished':
+                turn.update(end=t, outcome=f['outcome'], next_action=f['next_action'])
+                if not f['playback_pending']:
+                    turn['playback_end'] = t
+            elif kind == 'playback_ended':
+                turn['playback_end'] = t
+        elif e.get('event') == 'server':
+            if kind == 'speaking' and turn['speaking'] is None:
+                turn['speaking'] = t
+            elif kind == 'interrupted':
+                turn['interrupted'] = True
+    return {'id': stem, 'session_id': meta['session_id'], 'device': meta.get('device_name') or 'Unnamed device',
+            'detector': meta['vad'], 'rate': meta['rate'], 'output_rate': meta['output_rate'],
+            'start': start, 'end': end, 'events': len(events), 'turns': list(turns.values()),
+            'active': ended is None, 'completion_reason': ended.get('reason') if ended else None}
 
 
 def list_recordings():
@@ -129,7 +122,7 @@ def list_recordings():
             item = describe(p.stem, timeline(p.stem))
             item['turn_count'] = len(item.pop('turns'))
             results.append(item)
-        except (OSError, web.HTTPException):
+        except (OSError, KeyError, StopIteration, web.HTTPException):
             continue
     return sorted(results, key=lambda x: x['start'], reverse=True)
 
@@ -159,17 +152,18 @@ def pcm_read(path, first, last):
     return np.empty(0, dtype=np.int16), rate or 16000
 
 
-def clip(stem, direction, start, end):
+def clip(stem, direction, start, end, turn_id=None):
     events = timeline(stem)
     meta = describe(stem, events)
     rate = meta['rate' if direction == 'input' else 'output_rate']
     start = max(meta['start'], start)
     end = max(start, min(end, start + MAX_CLIP_SECONDS * 1000))
-    chunks = [e for e in events if e.get('event') == 'audio' and e.get('direction') == direction]
+    chunks = [e for e in events if e.get('event') == 'audio' and e.get('direction') == direction
+              and (direction != 'output' or turn_id is None or e.get('turn_id') == turn_id)]
     selected = []
     for e in chunks:
         offset = e.get('offset_samples', 0)
-        count = e.get('samples', e.get('bytes', 0) // 2)
+        count = e['samples']
         t = stamp(e)
         if direction == 'output':
             if start <= t <= end:
@@ -186,11 +180,17 @@ def clip(stem, direction, start, end):
     if not selected:
         return np.empty(0, dtype=np.int16), rate, start
     try:
-        first, last = min(a for a, _ in selected), max(b for _, b in selected)
-        samples, rate = pcm_read(recording_path(stem, suffix), first, min(last, first + rate * MAX_CLIP_SECONDS))
-        return samples, rate, start
+        parts = []
+        remaining = rate * MAX_CLIP_SECONDS
+        for first, last in selected:
+            samples, _ = pcm_read(recording_path(stem, suffix), first, min(last, first + remaining))
+            parts.append(samples)
+            remaining -= len(samples)
+            if remaining <= 0:
+                break
+        return np.concatenate(parts), rate, start
     except FileNotFoundError:
-        raise web.HTTPNotFound(text='Audio expired or was removed')
+        return np.empty(0, dtype=np.int16), rate, start
 
 
 def analyze(samples, rate):
@@ -298,91 +298,38 @@ def inspect_recording(stem):
     diagnostic = [e for e in events if e.get('event') == 'diagnostic']
     activity = []
     for e in events:
-        f = e.get('frame', {})
+        f = frame_of(e)
         kind = f.get('type')
-        if e.get('event') == 'recording_stopped':
-            activity.append({'time': stamp(e), 'stage': 'Recording stopped', 'detail': e.get('reason'), 'source': 'JSONL'})
-        elif e.get('event') == 'diagnostic' and kind in ('capture_started', 'capture_abandoned', 'endpoint', 'stt_started', 'stt_completed', 'stt_skipped', 'stt_error'):
+        if e.get('event') in ('recording_stopped', 'recording_ended'):
+            activity.append({'time': stamp(e), 'stage': e['event'].replace('_', ' '), 'detail': e.get('reason'), 'source': 'JSONL'})
+        elif e.get('event') == 'diagnostic' and kind in ('capture_started', 'capture_finished', 'capture_abandoned', 'endpoint', 'stt_started', 'stt_completed',
+                                                                    'stt_skipped', 'stt_error', 'turn_started', 'turn_finished', 'playback_ended'):
             fields = {k: v for k, v in f.items() if k not in ('type', 'text')}
             activity.append({'time': stamp(e), 'stage': kind.replace('_', ' '), 'detail': fields, 'source': 'JSONL'})
-    vad = [e['frame'] for e in diagnostic if e.get('frame', {}).get('type') == 'vad']
+    vad = [e['frame'] for e in diagnostic if frame_of(e).get('type') == 'vad']
     result['vad'] = {'blocks': len(vad), 'accepted': sum(bool(f.get('accepted')) for f in vad),
                      'max_probability': max((f.get('probability') or 0 for f in vad), default=0),
                      'max_speech_ms': max((f.get('speech_ms') or 0 for f in vad), default=0),
                      'reasons': {reason: sum(f.get('reason') == reason for f in vad) for reason in {f.get('reason') for f in vad}}}
-    elections = [e['frame'] for e in diagnostic if e.get('frame', {}).get('type') == 'arbitration']
+    elections = [e['frame'] for e in diagnostic if frame_of(e).get('type') == 'arbitration']
     for election in elections:
         election['source'] = 'JSONL election decision'
     activations = []
     for e in events:
-        f = e.get('frame', {})
+        f = frame_of(e)
         if e.get('event') != 'client' or f.get('type') not in ('wake', 'heard'):
             continue
         decision = next((d for d in events if d.get('event') == 'server'
-                         and d.get('frame', {}).get('claim_id') == f.get('claim_id')
-                         and d.get('frame', {}).get('type') in ('wake_grant', 'wake_deny')), None)
-        activations.append({'time': stamp(e), 'claim': f, 'decision': decision.get('frame', {}).get('type') if decision else None,
-                            'end': min(result['end'], next((stamp(n) for n in events if stamp(n) > stamp(e) and n.get('frame', {}).get('type') == 'wake'), result['end']))})
-        if elections or not decision:
-            continue
-        # Older captures: compare claims whose decision frames share this decision time.
-        claims = []
-        for path in ROOT.glob('input-*.jsonl'):
-            if path.is_symlink() or not ID.fullmatch(path.stem):
-                continue
-            try:
-                with path.open() as file:
-                    meta = json.loads(next(file))
-                    wakes = {}
-                    for line in file:
-                        if '"wake"' not in line and '"wake_grant"' not in line and '"wake_deny"' not in line:
-                            continue
-                        try:
-                            other = json.loads(line)
-                        except ValueError:
-                            continue
-                        frame = other.get('frame', {})
-                        if frame.get('type') == 'wake':
-                            wakes[frame.get('claim_id')] = frame
-                        elif (abs(stamp(other) - stamp(decision)) <= 20 and frame.get('wake_word') == f.get('wake_word')
-                              and frame.get('claim_id') in wakes):
-                            wake = wakes[frame['claim_id']]
-                            claims.append({'device_name': meta.get('device_name'), 'session.id': meta.get('session_id'),
-                                           'claim_id': wake.get('claim_id'), 'wake.confidence': wake.get('confidence'),
-                                           'wake.volume': wake.get('volume'), 'wake.heard_at': wake.get('heard_at'),
-                                           'claim.outcome': 'granted' if frame['type'] == 'wake_grant' else 'denied'})
-            except (OSError, ValueError, StopIteration):
-                continue
-        winner = next((c for c in claims if c['claim.outcome'] == 'granted'), None)
-        note = None
-        if winner and all(isinstance(c.get('wake.confidence'), (int, float)) for c in claims):
-            if all(c is winner or c['wake.confidence'] < winner['wake.confidence'] for c in claims):
-                note = 'The winner reports the highest confidence in these recorded claims.'
-        elections.append({'source': 'Matching recorded wake-decision times', 'claims': claims, 'note': note})
-    # Historical recordings can stop before the server does. Only expose known stage messages
-    # with this exact session ID; no unrelated gateway messages or transcript text are included.
-    if not diagnostic and result.get('session_id'):
-        try:
-            with (HERMES_HOME / 'logs/gateway.log').open(errors='replace') as file:
-                for line in file:
-                    if f"session={result['session_id']} " not in line:
-                        continue
-                    for marker, stage in [('converse onset:', 'Speech accepted'), ('converse endpoint:', 'Capture endpoint'), ('converse timing:', 'Turn result')]:
-                        if marker not in line:
-                            continue
-                        try:
-                            t = datetime.strptime(line[:23], '%Y-%m-%d %H:%M:%S,%f').timestamp() * 1000
-                        except ValueError:
-                            continue
-                        activity.append({'time': t, 'stage': stage, 'detail': line.split(marker, 1)[1].strip(), 'source': 'Server log'})
-                        break
-        except OSError:
-            pass
+                         and frame_of(d).get('claim_id') == f.get('claim_id')
+                         and frame_of(d).get('type') in ('wake_grant', 'wake_deny')), None)
+        activations.append({'time': stamp(e), 'claim': f, 'decision': frame_of(decision).get('type') if decision else None,
+                            'end': min(result['end'], next((stamp(n) for n in events if stamp(n) > stamp(e) and frame_of(n).get('type') == 'wake'), result['end']))})
     result['activity'] = sorted(activity, key=lambda x: x['time'])
     result['elections'] = elections
     result['activations'] = activations
     result['recording_stopped'] = next((e.get('reason') for e in events if e.get('event') == 'recording_stopped'), None)
-    result['incomplete'] = bool(result['recording_stopped']) or any(a['time'] > result['end'] + 1000 for a in activity if a['source'] == 'Server log')
+    result['incomplete'] = bool(result['recording_stopped']) or result['completion_reason'] in (
+        'writer_error', 'recording_unavailable', 'max_age')
     return result
 
 
@@ -402,7 +349,7 @@ async def audio(request):
             raise ValueError()
     except (KeyError, ValueError):
         raise web.HTTPBadRequest(text='Invalid time window')
-    samples, rate, _ = await asyncio.to_thread(clip, stem, direction, start, end)
+    samples, rate, _ = await asyncio.to_thread(clip, stem, direction, start, end, request.query.get('turn_id'))
     if request.query.get('view') == 'analysis':
         return web.json_response(await asyncio.to_thread(analyze, samples, rate))
     def encode():

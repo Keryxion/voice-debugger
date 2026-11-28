@@ -5,8 +5,12 @@ A conversation and audio inspector for Hermes machines.
 ## Compatibility
 
 Requires a Hermes installation with hermes-converse server recording enabled and the
-three-file recording format documented below. Basic Hermes chat/session logs alone are
-not sufficient; diagnostic detail depends on the events emitted by the recorder version.
+active-conversation format specified in
+[hermes-converse/specs/recordings.md](https://github.com/Keryxion/hermes-converse/blob/main/specs/recordings.md).
+Requires the writer changes in [hermes-converse PR #247](https://github.com/Keryxion/hermes-converse/pull/247).
+Idle connections create no recordings; follow-ups and barge-in stay together until standby
+and playback completion. Failed activations remain inspectable. Each recording shows its
+completion reason or Active. Update writer and reader together and delete old recordings.
 
 Requires Hermes WebUI authentication with `/api/auth/status` returning `auth_enabled`
 and `logged_in`, plus `/api/auth/login` for the viewer's sign-in form. Serve the viewer
@@ -20,8 +24,8 @@ recording selections. Shared links require the existing WebUI login.
 
 Select a recording to see conversation bubbles with microphone and reply playback, spectrograms,
 10 ms RMS/peak graphs, and clipping percentages. Click a graph to seek. Expand **Microphone during
-this reply** to compare echo against reply audio. The microphone window also covers idle audio or
-connections with no transcripts. Expand the JSONL timeline for the original events.
+this reply** to compare echo against reply audio. The microphone window also covers captured context and failed attempts
+with no transcripts. Expand the JSONL timeline for the original events.
 
 Wake arbitration lists candidate confidence, volume and detection time, with the winner and
 ranking input that decided the election. Volume-led elections also show raw dBFS, the configured
@@ -29,11 +33,6 @@ per-device correction, adjusted dBFS, confidence bonus and final composite score
 endpointing and STT start/skip/error/completion even when there are no conversation frames.
 Activations without turns still have microphone playback and graphs. Recorder overflow is
 shown as an incomplete capture, rather than implying the server rejected speech.
-
-For older captures, the viewer can compare candidates with matching recorded wake-decision
-timestamps and show this session's onset, endpoint and turn-result messages from the local
-`$HERMES_HOME/logs/gateway.log`. These are labeled as reconstructed comparisons or server-log
-observations; the original JSONL is not modified.
 
 The sidebar groups recordings by **day → device**, using the browser's local timezone.
 Days are newest first; devices are alphabetical; recordings within each device are ordered
@@ -79,10 +78,14 @@ Enable capture in hermes-converse separately with `HERMES_VOICE_DEBUG=1` and
 
 ## Deployment
 
-Clone the repository to `~/voice-debugger` on the Hermes machine and create its Python environment:
+Deploy a Git checkout of `Keryxion/voice-debugger` to `~/voice-debugger`. Keep `origin`
+pointing to that repository and the checkout clean so the deployed revision is discoverable:
 
 ```sh
+git clone https://github.com/Keryxion/voice-debugger.git ~/voice-debugger
 cd ~/voice-debugger
+git remote -v
+git rev-parse HEAD
 python3 -m venv .venv
 .venv/bin/pip install -r requirements.txt
 install -m 644 deploy/voice-debugger.service ~/.config/systemd/user/voice-debugger.service
@@ -102,36 +105,39 @@ and adjust the entry point and certificate resolver to match its existing config
 Install that edited file into Traefik's dynamic configuration directory. It routes
 `https://<hostname>/voice-debugger/` to the local service and strips the URL prefix.
 
-To update, copy or pull the latest checkout and run `systemctl --user restart voice-debugger`.
+To update, fetch and check out the intended commit or branch, then run
+`systemctl --user restart voice-debugger`. Use `git status`, `git remote -v`, and
+`git rev-parse HEAD` to identify the deployed source; do not deploy loose source copies.
 To remove, delete the viewer's Traefik configuration and disable the user service.
 
 ## Interpretation
 
-- Expects the three-file hermes-converse format: `input-<id>.wav`, `input-<id>-output.wav`,
-  and `input-<id>.jsonl`. IDs are 32 hexadecimal characters. Live/incomplete final JSONL lines
+- Expects the active-conversation hermes-converse format: `input-<id>.wav`, `input-<id>-output.wav`,
+  and `input-<id>.jsonl`. Each WAV exists only if that direction captured audio.
+  IDs are 32 hexadecimal characters. Live/incomplete final JSONL lines
   are tolerated, as are WAV headers that have not been finalized yet.
 - Turns are grouped by `turn_id`; transcripts come from recorder-local diagnostic events,
-  independently of the client's transcript option. Older captures without these events can
-  display server transcript frames when present.
-  Wake-word grants are shown on the user card, with the wake phrase and claim ID; new diagnostic
-  transcripts carry the turn's wake-versus-follow-up origin explicitly.
+  independently of the client's transcript option. Explicit capture and turn IDs join
+  overlapping captures, interruptions, and replies. User transcripts carry the turn's
+  wake-versus-follow-up origin and claim ID.
 - The user card is microphone **context** before the reply, rather than a claimed precise VAD
   boundary. It can include silence and earlier playback. Long idle periods are limited to the
   last 120 seconds. Use the microphone window to inspect another section of the recording.
 - Clips are limited to 120 seconds per request. Times above the graphs refer to wall-clock
   recording time; the playback axis follows the concatenated PCM samples. Missing packets and
   wall-clock gaps are visible in JSONL, and are not filled with synthetic silence.
-- Outgoing clips select whole PCM chunks by send time, preserving their beginning even when
-  the server sends multiple chunks ahead of playback. Microphone comparison continues through
-  the client's listening report for the turn; without one, it estimates completion from queued
-  PCM duration. These are playback context windows, not measured AEC delay.
+- Reply clips select whole PCM chunks by turn ID and send-time window, preserving their
+  beginning even when the server sends multiple chunks ahead of playback or adjacent replies
+  share a timestamp. Microphone comparison continues through the explicit playback-end event,
+  including completion by the server's playback timeout. These are playback context windows,
+  not measured AEC delay.
 - Reply timestamps are server chunk times, not measured speaker playback. The microphone is
   the signal received from the client, after any device processing; it is not pre-AEC capture.
 - Spectrogram: Hann-windowed 512-point FFT, linear frequency axis, −100 to 0 dBFS color scale
   (dark to bright), at most about 700 time columns. RMS/peak are calculated every 10 ms from PCM.
   Clipping counts absolute sample values at or above 0.999 full scale.
 - Files remain subject to the recorder's retention rules. The sidebar updates automatically;
-  reselect a recording to update a connection still being captured.
+  reselect a recording to update a conversation still being captured.
 
 ## Verification
 
