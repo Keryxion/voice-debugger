@@ -230,6 +230,38 @@ class AuthTests(unittest.IsolatedAsyncioTestCase):
             response=await self.client.delete('/api/recordings/not-a-recording',headers={'X-Requested-With':'XMLHttpRequest'})
             self.assertEqual(response.status,404)
 
+    async def test_bulk_delete_auth_validation_and_archive(self):
+        headers={'X-Requested-With':'XMLHttpRequest'}
+        url='/api/recordings/delete'
+        with tempfile.TemporaryDirectory() as folder, patch.object(viewer,'ROOT',Path(folder)):
+            root=Path(folder);fixture(root)
+            response=await self.client.post(url,json={'ids':[STEM]},headers=headers)
+            self.assertEqual(response.status,401)
+            self.status['logged_in']=True
+            response=await self.client.post(url,json={'ids':[STEM]})
+            self.assertEqual(response.status,403)
+            for body in [{'ids':[STEM,'../private']},{'ids':[]},{'ids':None},[],{}]:
+                response=await self.client.post(url,json=body,headers=headers)
+                self.assertEqual(response.status,400)
+                self.assertTrue((root/(STEM+'.jsonl')).exists())
+            other='input-'+'b'*32
+            for suffix in ['.wav','-output.wav','.jsonl']:
+                (root/(other+suffix)).write_bytes((root/(STEM+suffix)).read_bytes())
+            untouched=root/('input-'+'c'*32+'.jsonl');untouched.write_text('{}')
+            response=await self.client.post(url,json={'ids':[STEM,other,STEM]},headers=headers)
+            self.assertEqual(response.status,200)
+            self.assertEqual(await response.json(),{'deleted':[STEM,other],'failed':[]})
+            self.assertEqual(len(list((root/'deleted').iterdir())),6)
+            self.assertTrue(untouched.exists())
+
+    async def test_bulk_delete_reports_partial_failure_and_continues(self):
+        self.status['logged_in']=True
+        other='input-'+'b'*32
+        with patch.object(viewer,'delete_recording',side_effect=[PermissionError(),None]) as archive:
+            response=await self.client.post('/api/recordings/delete',json={'ids':[STEM,other]},headers={'X-Requested-With':'XMLHttpRequest'})
+            self.assertEqual(await response.json(),{'deleted':[other],'failed':[STEM]})
+            self.assertEqual(archive.call_count,2)
+
     async def test_recording_page_and_proxy_prefix(self):
         response=await self.client.get(f'/recordings/{STEM}')
         self.assertEqual(response.status,200)

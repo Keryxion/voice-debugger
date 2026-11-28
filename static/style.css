@@ -3,3 +3,7 @@
 .recording-toolbar{display:flex;justify-content:space-between;align-items:start;gap:16px}.recording-toolbar button{margin-top:14px;white-space:nowrap}.danger{color:#ffb3b3;border-color:#764848;background:#352127}.danger:hover{border-color:#ffb3b3}@media(max-width:600px){.recording-toolbar{flex-wrap:wrap}.recording-toolbar button{margin:0 0 16px}}
 
 .claims{width:100%;border-collapse:collapse;font-size:.85rem}.claims th,.claims td{text-align:left;padding:10px 8px;border-bottom:1px solid var(--line)}.claims th{color:var(--muted);font-weight:500}.capture-warning{padding:16px;background:#3b2c1d;color:#ffcf91;border:1px solid #805a31;border-radius:8px;margin:20px 0}#diagnostics h2{margin:24px 0 14px}#diagnostics .inspector{overflow:auto}#diagnostics .helper{overflow-wrap:anywhere}
+
+.session-day,.session-device{flex-shrink:0;min-width:0}.session-day>summary,.session-device>summary{cursor:pointer;overflow-wrap:anywhere;padding:8px 2px}.session-day>summary{font-size:.85rem;font-weight:650;color:var(--mint);border-bottom:1px solid var(--line)}.session-device{margin:6px 0 12px 8px}.session-device>summary{font-size:.85rem;font-weight:550}.session-device .session{margin:6px 0}.session strong{font-size:.8rem;overflow-wrap:anywhere}
+
+.session-day>summary,.session-device>summary{position:relative;padding-right:35px;min-height:38px}.group-trash{position:absolute;right:0;top:2px;padding:5px 7px;font-size:.9rem;line-height:1.2;background:transparent;color:#ffb3b3;border-color:transparent}.group-trash:hover{background:#352127;border-color:#764848}
