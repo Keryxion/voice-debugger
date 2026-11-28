@@ -106,7 +106,7 @@ function renderList(){
   let b=existing.get(r.id);
   if(!b){b=node('button','session');b.dataset.id=r.id;b.append(node('strong'),node('small'),node('small'));b.onclick=()=>select(r.id);}
   b.classList.toggle('active',current?.id===r.id);
-  const texts=[`Last activity ${date(r.end||r.start)}`,`Started ${date(r.start)}`,`${r.turn_count} exchanges · ${seconds((r.end-r.start)/1000)}`];
+  const texts=[`Last activity ${date(r.end||r.start)}`,`Started ${date(r.start)}`,`${r.turn_count} exchanges · ${seconds((r.end-r.start)/1000)} · ${r.completion_reason||'Active'}`];
   texts.forEach((text,j)=>{if(b.children[j].textContent!==text)b.children[j].textContent=text;});
    place(deviceEl,b);retained.add(b);
    }
@@ -123,7 +123,7 @@ async function select(id, updateURL=true){
   const r=await api(`api/recordings/${id}`);if(gen!==generation)return;current=r;if(updateURL)recordingURL(id);renderList();$('#workspace').hidden=false;$('#empty').hidden=true;$('#events').textContent='';$('#window-audio').replaceChildren();
   $('#title').textContent=r.device;$('#subtitle').textContent=`${date(r.start)} · ${r.session_id || r.id}`;
   const info=$('#summary');info.replaceChildren();
-  for(const [label,value] of [['Exchanges',r.turns.length],['Microphone',`${r.rate/1000} kHz`],['Reply',`${r.output_rate/1000} kHz`],['Detector',r.vad||'Unknown'],['Duration',seconds((r.end-r.start)/1000)]]){const d=node('div');d.append(node('small','',label),node('strong','',value));info.append(d);}
+  for(const [label,value] of [['Exchanges',r.turns.length],['Microphone',`${r.rate/1000} kHz`],['Reply',`${r.output_rate/1000} kHz`],['Detector',r.detector||'Unknown'],['Recording',r.completion_reason||'Active'],['Duration',seconds((r.end-r.start)/1000)]]){const d=node('div');d.append(node('small','',label),node('strong','',value));info.append(d);}
   renderDiagnostics(r,gen);
   const conversation=$('#conversation');conversation.replaceChildren();
   for(const t of r.turns){
@@ -131,19 +131,20 @@ async function select(id, updateURL=true){
    const userStart=Math.max(t.start,userEnd-120000);
    if(t.user || userEnd>userStart){
     const b=bubble('user',t.user,userEnd,t.id);
+    if(t.outcome)b.append(node('p','helper',`Outcome: ${t.outcome} · next action: ${t.next_action}`));
     if(t.activation) b.append(node('p','helper',`${t.activation.kind==='wake_word'||t.activation.kind==='wake'?'Wake word':'Activation'}: ${t.activation.wake_word || t.activation.kind} · ${t.activation.claim_id || ''}`));b.append(node('p','helper','Microphone context before the reply; may include silence or the preceding reply.'));
     b.append(audioPanel(r,'input',userStart,userEnd,'Microphone',gen));conversation.append(b);
    }
    if(t.speaking!==null || t.assistant){
     const start=t.speaking || t.user_end || t.start;const end=Math.max(start+100,t.end);
     const b=bubble('assistant',t.assistant,start,t.id,t.interrupted);
-    b.append(audioPanel(r,'output',start-250,end,'Reply audio',gen));
+    b.append(audioPanel(r,'output',start-250,end,'Reply audio',gen,t.id));
     const mic=node('details');mic.append(node('summary','','Microphone during this reply · AEC comparison'));
     mic.addEventListener('toggle',()=>{if(mic.open&&!mic.dataset.loaded){mic.dataset.loaded='1';mic.append(audioPanel(r,'input',start-250,t.playback_end || end,'Microphone during reply',gen));}});
     b.append(mic);conversation.append(b);
    }
   }
-  if(!r.turns.length){conversation.append(node('p','helper','No conversation turns have been recorded in this connection yet. Use the microphone window above to inspect any captured audio.'));}
+  if(!r.turns.length){conversation.append(node('p','helper','No reply turn was created. Inspect the activation and capture diagnostics above, or listen to the captured microphone audio.'));}
   notice('');
  }catch(e){if(gen===generation){clearSelection(false);renderList();notice(e.message);}}
 }
@@ -179,13 +180,13 @@ function bubble(role,text,t,id,interrupted=false){
  const b=node('article',`bubble ${role}`),identity=node('div','identity');identity.append(node('strong','',role==='user'?'Microphone / You':`Assistant${interrupted?' · interrupted':''}`),node('time','',date(t)));b.append(identity);if(text)b.append(node('div','text',text));b.title=`Turn ${id}`;return b;
 }
 const observer=new IntersectionObserver(entries=>{for(const e of entries)if(e.isIntersecting){observer.unobserve(e.target);e.target.load();}},{rootMargin:'150px'});
-function audioPanel(r,direction,start,end,label,gen){
+function audioPanel(r,direction,start,end,label,gen,turnId=null){
  const panel=node('div','audio-panel');const head=node('div','audio-heading');head.append(node('strong','',label),node('span','',`${seconds((start-r.start)/1000)} – ${seconds((Math.min(end,start+120000)-r.start)/1000)} from start`));panel.append(head);
  const status=node('p','helper','Loading audio analysis…');panel.append(status);
  let loaded=false;
  panel.load=async()=>{
   if(loaded||gen!==generation)return;loaded=true;
-  const params=new URLSearchParams({direction,start:String(start),end:String(end)}),url=`api/recordings/${r.id}/audio?${params}`;
+  const params=new URLSearchParams({direction,start:String(start),end:String(end)});if(turnId)params.set('turn_id',turnId);const url=`api/recordings/${r.id}/audio?${params}`;
   try{
    const data=await api(`${url}&view=analysis`);if(gen!==generation)return;status.remove();
    if(!data.duration){panel.append(node('p','helper','No audio was captured in this window.'));return;}

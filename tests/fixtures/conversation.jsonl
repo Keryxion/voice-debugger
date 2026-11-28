@@ -1,0 +1,18 @@
+{"event":"recording_started","unix_ms":1800000000000,"reason":"capture","session_id":"s1","device_name":"Family","vad":"silero","rate":16000,"output_rate":24000}
+{"event":"diagnostic","unix_ms":1800000001200,"frame":{"type":"capture_started","capture_id":"c1","wake":false}}
+{"event":"audio","unix_ms":1800000001300,"direction":"input","received_unix_ms":1800000001300,"offset_samples":0,"samples":1600}
+{"event":"diagnostic","unix_ms":1800000001400,"frame":{"type":"capture_finished","capture_id":"c1","outcome":"request"}}
+{"event":"diagnostic","unix_ms":1800000001401,"frame":{"type":"transcript","turn_id":"t1","role":"user","text":"Tell me a story","activation":{"kind":"speech","claim_id":null}}}
+{"event":"diagnostic","unix_ms":1800000001402,"frame":{"type":"turn_started","turn_id":"t1","capture_id":"c1","source":"speech"}}
+{"event":"server","unix_ms":1800000001500,"frame":{"type":"speaking","turn_id":"t1"}}
+{"event":"audio","unix_ms":1800000001500,"direction":"output","received_unix_ms":1800000001500,"offset_samples":0,"samples":2400,"turn_id":"t1"}
+{"event":"diagnostic","unix_ms":1800000001550,"frame":{"type":"capture_started","capture_id":"c2","wake":false}}
+{"event":"server","unix_ms":1800000001600,"frame":{"type":"interrupted","turn_id":"t1"}}
+{"event":"diagnostic","unix_ms":1800000001601,"frame":{"type":"turn_finished","turn_id":"t1","outcome":"barged","next_action":"listen","playback_pending":false}}
+{"event":"diagnostic","unix_ms":1800000001700,"frame":{"type":"capture_finished","capture_id":"c2","outcome":"request"}}
+{"event":"diagnostic","unix_ms":1800000001701,"frame":{"type":"turn_started","turn_id":"t2","capture_id":"c2","source":"speech"}}
+{"event":"server","unix_ms":1800000001800,"frame":{"type":"speaking","turn_id":"t2"}}
+{"event":"audio","unix_ms":1800000001800,"direction":"output","received_unix_ms":1800000001800,"offset_samples":2400,"samples":2400,"turn_id":"t2"}
+{"event":"diagnostic","unix_ms":1800000001900,"frame":{"type":"turn_finished","turn_id":"t2","outcome":"completed","next_action":"standby","playback_pending":true}}
+{"event":"diagnostic","unix_ms":1800000001950,"frame":{"type":"playback_ended","turn_id":"t2","reason":"reported"}}
+{"event":"recording_ended","unix_ms":1800000001951,"reason":"standby"}

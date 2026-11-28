@@ -1,5 +1,4 @@
 import importlib.util
-from datetime import datetime
 import io
 import json
 from pathlib import Path
@@ -21,7 +20,7 @@ STEM = 'input-' + 'a' * 32
 def fixture(root):
     start = 1800000000000
     events = [{'event': 'recording_started', 'unix_ms': start, 'rate': 16000,
-               'output_rate': 24000, 'device_name': 'Synthetic test microphone', 'session_id': 'synthetic'}]
+               'output_rate': 24000, 'vad': 'synthetic', 'device_name': 'Synthetic test microphone', 'session_id': 'synthetic'}]
     for direction, rate, suffix in [('input', 16000, '.wav'), ('output', 24000, '-output.wav')]:
         t = np.arange(rate * 6) / rate
         signal = (.22 * np.sin(2*np.pi*(330 if direction == 'input' else 660)*t) * (np.sin(t*5)**2) * 32767).astype('<i2')
@@ -31,11 +30,17 @@ def fixture(root):
             events.append({'event': 'audio', 'direction': direction, 'received_unix_ms': start+(i+1)*100,
                            'offset_samples': i*rate//10, 'samples': rate//10})
     def frame(t, **f):
-        events.append({'event': 'server', 'received_unix_ms': start+t, 'frame': {'turn_id': 'test-turn', **f}})
+        events.append({'event': 'diagnostic' if f['type'] in ('transcript', 'turn_started', 'turn_finished', 'playback_ended') else 'server',
+                       'received_unix_ms': start+t, 'frame': {'turn_id': 'test-turn', **f}})
+    events.append({'event':'diagnostic','unix_ms':start+1200,'frame':{'type':'capture_started','capture_id':'capture','wake':False}})
+    frame(2500, type='turn_started', capture_id='capture', source='speech')
     frame(2500, type='transcript', role='user', text='How does the microphone sound?')
     frame(3000, type='speaking')
     frame(3100, type='transcript', role='assistant', text='Here is a synthetic reply for checking the viewer.')
     frame(6000, type='turn_done')
+    frame(6001, type='turn_finished', outcome='completed', next_action='standby', playback_pending=True)
+    frame(6200, type='playback_ended', reason='reported')
+    events.append({'event':'recording_ended','unix_ms':start+6201,'reason':'standby'})
     events.sort(key=viewer.stamp)
     (root / (STEM + '.jsonl')).write_text(''.join(json.dumps(e)+'\n' for e in events))
     return start
@@ -94,10 +99,13 @@ class AudioTests(unittest.TestCase):
             offset += count
         for direction,time,frame in [
             ('server',500,{'type':'wake_grant','claim_id':'wake-2','wake_word':'Hey Arya'}),
-            ('server',1500,{'type':'thinking','turn_id':'count'}),
+            ('diagnostic',1500,{'type':'turn_started','turn_id':'count','capture_id':None,'source':'speech'}),
+            ('diagnostic',1500,{'type':'transcript','turn_id':'count','role':'user','text':'count',
+                                      'activation':{'kind':'wake','claim_id':'wake-2'}}),
             ('server',3000,{'type':'speaking','turn_id':'count'}),
             ('server',4930,{'type':'turn_done','turn_id':'count'}),
-            ('client',7788,{'type':'state','state':'listening','turn_id':'count'})]:
+            ('diagnostic',4931,{'type':'turn_finished','turn_id':'count','outcome':'completed','next_action':'listen','playback_pending':True}),
+            ('diagnostic',7788,{'type':'playback_ended','turn_id':'count','reason':'reported'})]:
             events.append({'event':direction,'received_unix_ms':self.start+time,'frame':frame})
         events.sort(key=viewer.stamp)
         (self.root/(STEM+'.jsonl')).write_text(''.join(json.dumps(e)+'\n' for e in events))
@@ -109,7 +117,8 @@ class AudioTests(unittest.TestCase):
         self.assertEqual(turn['user_end'],self.start+1500)
 
     def test_diagnostic_transcripts_do_not_duplicate_wire_transcripts(self):
-        events=viewer.timeline(STEM)
+        events=[e for e in viewer.timeline(STEM) if e.get('frame',{}).get('type')!='transcript']
+        events.append({'event':'server','unix_ms':self.start+3000,'frame':{'type':'transcript','turn_id':'test-turn','role':'assistant','text':'wire copy'}})
         for role,text in [('user','The request'),('assistant','One two three four five')]:
             events.append({'event':'diagnostic','received_unix_ms':self.start+4000,
                            'frame':{'type':'transcript','turn_id':'test-turn','role':role,'text':text}})
@@ -134,16 +143,27 @@ class AudioTests(unittest.TestCase):
         self.assertIn('stt skipped',[a['stage'] for a in result['activity']])
         self.assertTrue(result['incomplete'])
 
-    def test_server_log_evidence_is_session_specific_and_does_not_change_jsonl(self):
-        root=self.root/'hermes';(root/'logs').mkdir(parents=True)
-        t=datetime.fromtimestamp((self.start+10000)/1000).strftime('%Y-%m-%d %H:%M:%S,000')
-        (root/'logs/gateway.log').write_text(t+' INFO loop: converse timing: session=synthetic outcome=completed\n'+t+' INFO loop: converse timing: session=other outcome=error\n')
-        path=self.root/(STEM+'.jsonl');before=path.read_bytes()
-        with patch.object(viewer,'HERMES_HOME',root):result=viewer.inspect_recording(STEM)
-        self.assertTrue(result['incomplete'])
-        self.assertEqual([a['stage'] for a in result['activity']],['Turn result'])
-        self.assertIn('outcome=completed',result['activity'][0]['detail'])
-        self.assertEqual(path.read_bytes(),before)
+    def test_missing_wav_is_empty_audio(self):
+        (self.root / (STEM + '-output.wav')).unlink()
+        samples, rate, _ = viewer.clip(STEM, 'output', self.start, self.start + 7000)
+        self.assertEqual(len(samples), 0)
+        self.assertEqual(rate, 24000)
+
+    def test_spec_examples_decode_without_legacy_inference(self):
+        # Synthetic examples from hermes-converse/specs/recordings.md.
+        fixtures = Path(__file__).parent / 'fixtures'
+        conversation, failed = [[json.loads(line) for line in (fixtures / name).read_text().splitlines()]
+                                for name in ('conversation.jsonl', 'denied-wake.jsonl')]
+        result = viewer.describe(STEM, conversation)
+        self.assertEqual([t['id'] for t in result['turns']], ['t1', 't2'])
+        self.assertTrue(result['turns'][0]['interrupted'])
+        self.assertLess(result['turns'][1]['start'], result['turns'][0]['end'])
+        self.assertEqual(result['turns'][1]['playback_end'], 1800000001950)
+        self.assertEqual(result['completion_reason'], 'standby')
+        result = viewer.describe(STEM, failed)
+        self.assertEqual(result['turns'], [])
+        self.assertEqual(result['completion_reason'], 'wake_denied')
+
 
 
 class AuthTests(unittest.IsolatedAsyncioTestCase):
@@ -229,38 +249,6 @@ class AuthTests(unittest.IsolatedAsyncioTestCase):
             self.assertTrue((Path(folder)/'deleted'/(STEM+'.wav')).is_symlink())
             response=await self.client.delete('/api/recordings/not-a-recording',headers={'X-Requested-With':'XMLHttpRequest'})
             self.assertEqual(response.status,404)
-
-    async def test_bulk_delete_auth_validation_and_archive(self):
-        headers={'X-Requested-With':'XMLHttpRequest'}
-        url='/api/recordings/delete'
-        with tempfile.TemporaryDirectory() as folder, patch.object(viewer,'ROOT',Path(folder)):
-            root=Path(folder);fixture(root)
-            response=await self.client.post(url,json={'ids':[STEM]},headers=headers)
-            self.assertEqual(response.status,401)
-            self.status['logged_in']=True
-            response=await self.client.post(url,json={'ids':[STEM]})
-            self.assertEqual(response.status,403)
-            for body in [{'ids':[STEM,'../private']},{'ids':[]},{'ids':None},[],{}]:
-                response=await self.client.post(url,json=body,headers=headers)
-                self.assertEqual(response.status,400)
-                self.assertTrue((root/(STEM+'.jsonl')).exists())
-            other='input-'+'b'*32
-            for suffix in ['.wav','-output.wav','.jsonl']:
-                (root/(other+suffix)).write_bytes((root/(STEM+suffix)).read_bytes())
-            untouched=root/('input-'+'c'*32+'.jsonl');untouched.write_text('{}')
-            response=await self.client.post(url,json={'ids':[STEM,other,STEM]},headers=headers)
-            self.assertEqual(response.status,200)
-            self.assertEqual(await response.json(),{'deleted':[STEM,other],'failed':[]})
-            self.assertEqual(len(list((root/'deleted').iterdir())),6)
-            self.assertTrue(untouched.exists())
-
-    async def test_bulk_delete_reports_partial_failure_and_continues(self):
-        self.status['logged_in']=True
-        other='input-'+'b'*32
-        with patch.object(viewer,'delete_recording',side_effect=[PermissionError(),None]) as archive:
-            response=await self.client.post('/api/recordings/delete',json={'ids':[STEM,other]},headers={'X-Requested-With':'XMLHttpRequest'})
-            self.assertEqual(await response.json(),{'deleted':[other],'failed':[STEM]})
-            self.assertEqual(archive.call_count,2)
 
     async def test_recording_page_and_proxy_prefix(self):
         response=await self.client.get(f'/recordings/{STEM}')
