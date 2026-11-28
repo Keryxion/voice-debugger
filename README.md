@@ -2,6 +2,18 @@
 
 A conversation and audio inspector for Hermes machines.
 
+## Compatibility
+
+Requires a Hermes installation with hermes-converse server recording enabled and the
+three-file recording format documented below. Basic Hermes chat/session logs alone are
+not sufficient; diagnostic detail depends on the events emitted by the recorder version.
+
+Requires Hermes WebUI authentication with `/api/auth/status` returning `auth_enabled`
+and `logged_in`, plus `/api/auth/login` for the viewer's sign-in form. Serve the viewer
+and WebUI on the same origin so the WebUI session cookie reaches both. Configure
+`WEBUI_URL` and `WEBUI_PATH` for the installation. Authentication must be enabled;
+the viewer denies recording access when it is disabled or unavailable.
+
 Selecting a recording updates the address bar to `/voice-debugger/recordings/input-<id>`. Copy that URL to
 open the same recording directly, including after signing in. Browser Back and Forward follow
 recording selections. Shared links require the existing WebUI login.
