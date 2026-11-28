@@ -271,6 +271,27 @@ async def delete(request):
     return web.json_response({'deleted': True})
 
 
+async def delete_many(request):
+    if request.headers.get('X-Requested-With') != 'XMLHttpRequest':
+        raise web.HTTPForbidden()
+    try:
+        ids = (await request.json())['ids']
+        if not isinstance(ids, list) or not ids or any(not isinstance(i, str) or not ID.fullmatch(i) for i in ids):
+            raise ValueError()
+    except (ValueError, TypeError, KeyError):
+        raise web.HTTPBadRequest(text='Expected a nonempty list of recording IDs')
+    def archive():
+        deleted, failed = [], []
+        for stem in dict.fromkeys(ids):
+            try:
+                delete_recording(stem)
+                deleted.append(stem)
+            except OSError:
+                failed.append(stem)
+        return {'deleted': deleted, 'failed': failed}
+    return web.json_response(await asyncio.to_thread(archive))
+
+
 def inspect_recording(stem):
     events = timeline(stem)
     result = describe(stem, events)
@@ -436,6 +457,7 @@ def create_app():
     app = web.Application(middlewares=[auth])
     app.cleanup_ctx.append(lifecycle)
     app.router.add_get('/api/recordings', sessions)
+    app.router.add_post('/api/recordings/delete', delete_many)
     app.router.add_get('/api/recordings/{stem}', detail)
     app.router.add_delete('/api/recordings/{stem}', delete)
     app.router.add_get('/api/recordings/{stem}/audio', audio)

@@ -10,7 +10,7 @@ async function api(url, options) {
  if(!res.ok)throw Error(await res.text());return res.json();
 }
 function notice(text){$('#notice').textContent=text;}
-let refreshing=false;
+let refreshing=false,groupDeleting=false;
 function recordingURL(id, replace=false){
  const url=new URL(location.href);
  url.pathname=new URL(id?`recordings/${id}`:'./',document.baseURI).pathname;
@@ -33,9 +33,10 @@ function clearSelection(updateURL=true){
  $('#subtitle').textContent='Conversation, microphone signal, and reply audio in one place.';
 }
 async function refresh(quiet=false){
- if(refreshing)return;refreshing=true;
+ if(refreshing||groupDeleting)return;refreshing=true;
  try{
   const next=await api('api/recordings');$('#login').hidden=true;
+  if(groupDeleting)return;
   if(JSON.stringify(next)!==JSON.stringify(recordings)){recordings=next;renderList();}
   if(current&&!recordings.some(r=>r.id===current.id)){clearSelection();renderList();}
   if(!quiet)notice(recordings.length?'':'No recordings yet. Enable server recording and connect a microphone.');
@@ -56,10 +57,23 @@ function recordingGroups(items){
  }
  return [...days.values()].map(day=>({...day,devices:[...day.devices].sort(([a],[b])=>a.localeCompare(b))}));
 }
+async function deleteGroup(items){
+ if(groupDeleting)return;
+ groupDeleting=true;renderList();
+ try{
+  const result=await api('api/recordings/delete',{method:'POST',headers:{'Content-Type':'application/json','X-Requested-With':'XMLHttpRequest'},body:JSON.stringify({ids:items.map(r=>r.id)})});
+  const deleted=new Set(result.deleted);
+  if(current&&deleted.has(current.id))clearSelection();
+  recordings=recordings.filter(r=>!deleted.has(r.id));
+  notice(result.failed.length?`${deleted.size} recordings moved to deleted; ${result.failed.length} could not be moved. Try again.`:`${deleted.size} recordings moved to deleted.`);
+ }catch(e){notice(e.message);}
+ finally{groupDeleting=false;renderList();await refresh(true);}
+}
 function renderList(){
  const list=$('#sessions'),filter=$('#filter').value.toLowerCase();
  const existing=new Map([...list.querySelectorAll('.session')].map(b=>[b.dataset.id,b]));
  const visible=recordings.filter(r=>`${r.device} ${r.session_id} ${r.id}`.toLowerCase().includes(filter));
+ const allDays=new Map(recordingGroups(recordings).map(day=>[day.key,day]));
  const retained=new Set();
  const positions=new Map();
  function place(parent,el){
@@ -67,17 +81,27 @@ function renderList(){
   if(parent.children[i]!==el)parent.insertBefore(el,parent.children[i]||null);
   positions.set(parent,i+1);
  }
- function group(parent,key,label,cls){
+ function group(parent,key,label,cls,items){
   let el=[...parent.children].find(e=>e.dataset.group===key);
-  if(!el){el=node('details',cls);el.dataset.group=key;el.open=true;el.append(node('summary'));}
-  if(el.firstElementChild.textContent!==label)el.firstElementChild.textContent=label;
+  if(!el){
+   el=node('details',cls);el.dataset.group=key;el.open=true;
+   const summary=node('summary'),text=node('span'),trash=node('button','group-trash','🗑');
+   trash.type='button';summary.append(text,trash);el.append(summary);
+  }
+  const summary=el.firstElementChild,text=summary.firstElementChild,trash=summary.lastElementChild;
+  if(text.textContent!==label)text.textContent=label;
+  trash.title=`Move all ${items.length} recordings in ${label} to deleted`;
+  trash.setAttribute('aria-label',trash.title);trash.disabled=groupDeleting;
+  trash.onclick=e=>{e.preventDefault();e.stopPropagation();deleteGroup(items);};
   place(parent,el);retained.add(el);return el;
  }
  for(const day of recordingGroups(visible)){
   const label=new Date(day.time).toLocaleDateString(undefined,{weekday:'short',year:'numeric',month:'short',day:'numeric'});
-  const dayEl=group(list,day.key,label,'session-day');
+  const allDay=allDays.get(day.key);
+  const dayEl=group(list,day.key,label,'session-day',allDay.devices.flatMap(([,items])=>items));
   for(const [device,items] of day.devices){
-   const deviceEl=group(dayEl,device,`${device} · ${items.length}`,'session-device');
+   const allItems=allDay.devices.find(([name])=>name===device)[1];
+   const deviceEl=group(dayEl,device,`${device} · ${items.length}`,'session-device',allItems);
    for(const r of items){
   let b=existing.get(r.id);
   if(!b){b=node('button','session');b.dataset.id=r.id;b.append(node('strong'),node('small'),node('small'));b.onclick=()=>select(r.id);}

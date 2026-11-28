@@ -41,6 +41,10 @@ by most recent recorded event/audio, newest first. A recording appears once, und
 activity day, even if it started on an earlier day. Continuous idle audio also counts as activity.
 Day and device groups can be collapsed; refreshes preserve their open/closed state while they
 remain in the list. Filtering searches device names and session/recording IDs across all groups.
+The trash button on a day moves every recording in that day to `deleted/`; a device's trash
+button moves every recording for that device within that day. Both act immediately without
+confirmation, including recordings hidden by the search filter. Hover or focus the trash
+button for the full group count. New recordings arriving after the click are left alone.
 
 The sidebar updates every two seconds while the page is visible. Select a recording and use
 **Delete recording** to move its microphone WAV, reply WAV and JSONL into a private
