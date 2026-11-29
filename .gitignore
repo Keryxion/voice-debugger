@@ -7,3 +7,4 @@ __pycache__/
 
 # Synthetic examples from the public recording specification.
 !tests/fixtures/*.jsonl
+.DS_Store
