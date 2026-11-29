@@ -211,7 +211,14 @@ class AuthTests(unittest.IsolatedAsyncioTestCase):
             response=await self.client.get(url,headers={'Range':'bytes=999999-'})
             self.assertEqual(response.status,416)
             response=await self.client.get(url+'&view=analysis')
-            self.assertEqual((await response.json())['duration'],1)
+            analysis=await response.json()
+            self.assertEqual((analysis['duration'],analysis['window']),(1,1))
+            # A device that sent nothing for part of the window (half duplex,
+            # while it speaks): the window is reported so the viewer can say so.
+            wide=url.replace(f'end={start+2000}',f'end={start+60000}')
+            analysis=await (await self.client.get(wide+'&view=analysis')).json()
+            self.assertEqual(analysis['window'],59)
+            self.assertLess(analysis['duration'],analysis['window'])
             response=await self.client.get(url.replace('direction=input','direction=bad'))
             self.assertEqual(response.status,400)
 

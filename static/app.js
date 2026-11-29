@@ -189,7 +189,9 @@ function audioPanel(r,direction,start,end,label,gen,turnId=null){
   const params=new URLSearchParams({direction,start:String(start),end:String(end)});if(turnId)params.set('turn_id',turnId);const url=`api/recordings/${r.id}/audio?${params}`;
   try{
    const data=await api(`${url}&view=analysis`);if(gen!==generation)return;status.remove();
-   if(!data.duration){panel.append(node('p','helper','No audio was captured in this window.'));return;}
+   const gap=direction==='input'&&data.window!=null?data.window-data.duration:0;
+   if(!data.duration){panel.append(node('p','helper',direction==='input'&&data.window?`The device sent no microphone audio in this ${seconds(data.window)} window. A half-duplex device sends nothing while it speaks.`:'No audio was captured in this window.'));return;}
+   if(gap>1&&data.duration<data.window*.8)panel.append(node('p','capture-warning',`The device sent only ${seconds(data.duration)} of microphone audio in this ${seconds(data.window)} window; the other ${seconds(gap)} were not sent. A half-duplex device sends nothing while it speaks, so there is no microphone audio to compare with the reply. What is shown is the audio that did arrive, joined together.`));
    const player=document.createElement('audio');player.controls=true;player.preload='none';player.src=url;player.setAttribute('aria-label',`${label} playback`);panel.append(player);
    const level=plot(panel,'levels','0 dB','−100'),spec=plot(panel,'spectrogram',`${(data.rate/2000).toFixed(0)} kHz`,'0 Hz');
    const labels=node('div','x-labels');labels.append(node('span','','0s'),node('span','',seconds(data.duration)));panel.append(labels);
