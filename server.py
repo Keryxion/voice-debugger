@@ -351,7 +351,12 @@ async def audio(request):
         raise web.HTTPBadRequest(text='Invalid time window')
     samples, rate, _ = await asyncio.to_thread(clip, stem, direction, start, end, request.query.get('turn_id'))
     if request.query.get('view') == 'analysis':
-        return web.json_response(await asyncio.to_thread(analyze, samples, rate))
+        result = await asyncio.to_thread(analyze, samples, rate)
+        # How long the requested window is. A microphone clip can be far
+        # shorter: a half-duplex device sends nothing while it speaks, so the
+        # clip holds only what arrived, with no silence standing in for the gap.
+        result['window'] = round(min(end - start, MAX_CLIP_SECONDS * 1000) / 1000, 3)
+        return web.json_response(result)
     def encode():
         buffer = io.BytesIO()
         with wave.open(buffer, 'wb') as wav:
