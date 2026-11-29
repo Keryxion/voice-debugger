@@ -29,8 +29,8 @@ function clearSelection(updateURL=true){
  ++generation;current=null;resizeObservers.forEach(o=>o.disconnect());resizeObservers=[];observer.disconnect();
  document.querySelectorAll('audio').forEach(a=>{a.pause();a.removeAttribute('src');a.load();});
  $('#conversation').replaceChildren();$('#window-audio').replaceChildren();$('#events').textContent='';
- $('#workspace').hidden=true;$('#empty').hidden=false;$('#title').textContent='Listen closer.';
- $('#subtitle').textContent='Conversation, microphone signal, and reply audio in one place.';
+ $('#workspace').hidden=true;$('#empty').hidden=false;$('#title').textContent='';
+ $('#subtitle').textContent='';
 }
 async function refresh(quiet=false){
  if(refreshing||groupDeleting)return;refreshing=true;

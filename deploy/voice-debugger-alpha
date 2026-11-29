@@ -1,0 +1,43 @@
+#!/usr/bin/env bash
+# Forced SSH command for Crow. Install outside the checkout; see deploy/README.md.
+set -euo pipefail
+
+read -r action sha extra <<<"${SSH_ORIGINAL_COMMAND:-}" || true
+if [[ "${action:-}" != deploy || ! "${sha:-}" =~ ^[0-9a-f]{40}$ || -n "${extra:-}" ]]; then
+  echo 'usage: deploy <40-hex commit sha>' >&2
+  exit 2
+fi
+
+cd "$HOME/voice-debugger"
+exec 9>.git/alpha-deploy.lock
+flock -w 600 9
+previous=$(git rev-parse HEAD)
+if [[ "$previous" == "$sha" ]]; then
+  echo "$(hostname) already runs ${sha:0:7}"
+  exit 0
+fi
+if [[ -n "$(git status --porcelain)" ]]; then
+  echo 'checkout is not clean; refusing to deploy' >&2
+  exit 1
+fi
+git fetch -q origin "$sha"
+git checkout -q --detach "$sha"
+
+restart_and_check() {
+  systemctl --user restart voice-debugger || return 1
+  for _ in $(seq 30); do
+    if curl -fsS -o /dev/null --max-time 2 http://127.0.0.1:8793/; then return 0; fi
+    sleep 2
+  done
+  return 1
+}
+
+if .venv/bin/pip install -r requirements.txt && restart_and_check; then
+  echo "$(date -Is) ${previous:0:7} -> ${sha:0:7}" >> .git/alpha-deploy.log
+  echo "$(hostname) runs ${sha:0:7}, was ${previous:0:7}"
+else
+  echo "deploy failed; rolling back to ${previous:0:7}" >&2
+  git checkout -q --detach "$previous"
+  .venv/bin/pip install -r requirements.txt && restart_and_check || echo 'rollback failed' >&2
+  exit 1
+fi
