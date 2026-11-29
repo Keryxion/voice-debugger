@@ -78,6 +78,8 @@ Enable capture in hermes-converse separately with `HERMES_VOICE_DEBUG=1` and
 
 ## Deployment
 
+For PR deployments to selected alpha hosts, see [deploy/README.md](deploy/README.md).
+
 Deploy a Git checkout of `Keryxion/voice-debugger` to `~/voice-debugger`. Keep `origin`
 pointing to that repository and the checkout clean so the deployed revision is discoverable:
 
