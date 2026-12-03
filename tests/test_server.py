@@ -346,6 +346,19 @@ class ListingCacheTests(unittest.TestCase):
         self.assertNotIn(link.stem, {item['id'] for item in listing})
         self.assertEqual(listing, uncached_listing())
 
+    def test_unreadable_set_is_not_cached(self):
+        path = self.root / (self.stems[7] + '.jsonl')
+        real = self.parsed._mock_wraps
+        def unreadable(stem):
+            if stem == self.stems[7]:
+                raise PermissionError(stem)
+            return real(stem)
+        self.parsed.side_effect = unreadable
+        self.assertNotIn(self.stems[7], {item['id'] for item in viewer.list_recordings()})
+        self.assertNotIn(path, viewer._summaries)
+        self.parsed.side_effect = None
+        self.assertIn(self.stems[7], {item['id'] for item in viewer.list_recordings()})
+
     def test_returned_entries_do_not_alias_the_cache(self):
         viewer.list_recordings()[0]['device'] = 'changed by a caller'
         self.assertEqual(viewer.list_recordings(), uncached_listing())

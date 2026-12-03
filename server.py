@@ -192,10 +192,14 @@ def vad_timeline(start, events):
 
 
 def summarize(stem):
-    """One sidebar entry, or None when the JSONL cannot be described yet."""
+    """One sidebar entry, or None when the JSONL's content cannot be described yet.
+
+    OSError and HTTPException (unreadable or vanished file) propagate: they depend on
+    the file system rather than the content, so they must not be cached.
+    """
     try:
         item = describe(stem, timeline(stem))
-    except (OSError, KeyError, StopIteration, web.HTTPException):
+    except (KeyError, StopIteration):
         return None
     item['turn_count'] = len(item.pop('turns'))
     return item
@@ -224,7 +228,13 @@ def list_recordings():
             cached = _summaries.get(p)
             # Stat before parsing: a write that lands mid-parse changes the key, so the
             # next listing parses the file again rather than keeping a stale entry.
-            seen[p] = cached if cached and cached[0] == key else (key, summarize(p.stem))
+            if cached and cached[0] == key:
+                seen[p] = cached
+                continue
+            try:
+                seen[p] = (key, summarize(p.stem))
+            except (OSError, web.HTTPException):
+                continue
         # Files deleted, moved to deleted/ or expired by retention are forgotten.
         _summaries.clear()
         _summaries.update(seen)
