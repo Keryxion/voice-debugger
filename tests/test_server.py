@@ -165,6 +165,67 @@ class AudioTests(unittest.TestCase):
         self.assertEqual(result['completion_reason'], 'wake_denied')
 
 
+    def missed_wake_events(self):
+        events = [{'event':'recording_started','unix_ms':self.start,'reason':'wake','session_id':'synthetic',
+                   'device_name':'Synthetic','vad':'silero','rate':16000,'output_rate':24000},
+                  {'event':'client','received_unix_ms':self.start+1200,'frame':{'type':'heard','wake_word':'test'}}]
+        # Two seconds of loud blocks that the detector calls unvoiced, written in late batches.
+        for i in range(60):
+            events.append({'event':'diagnostic','unix_ms':self.start+9000,'frame':{
+                'type':'vad','processed_unix_ms':self.start+2000+i*32,'phase':'generation','accepted':False,
+                'probability':.001,'rms':900 if i % 4 else 100,'gain':2,'threshold':300,'reason':'not_voiced',
+                'speech_ms':0,'min_speech_ms':250,'speech_threshold':.5}})
+        events.append({'event':'recording_ended','unix_ms':self.start+11000,'reason':'wake_timeout'})
+        return events
+
+    def write(self, events):
+        (self.root/(STEM+'.jsonl')).write_text(''.join(json.dumps(e)+'\n' for e in events))
+
+    def test_wake_without_capture_is_a_missed_request(self):
+        self.write(self.missed_wake_events())
+        listed=viewer.list_recordings()[0]['outcome']
+        self.assertTrue(listed['missed_request'])
+        self.assertEqual((listed['start_reason'],listed['end_reason'],listed['captures']),('wake','wake_timeout',0))
+        timeline=viewer.inspect_recording(STEM)['vad_timeline']
+        self.assertEqual(len(timeline['blocks']),60)
+        self.assertEqual(timeline['blocks'][0][0],2.0)  # Placed at processing time, not the batch write.
+        self.assertEqual(timeline['loud_unvoiced'],[[2.032,3.92]])
+        self.assertEqual([m['label'] for m in timeline['markers']],['heard','ended wake_timeout'])
+
+    def test_voiced_or_playback_blocks_are_not_loud_unvoiced(self):
+        events=self.missed_wake_events()
+        for e in events:
+            f=e.get('frame',{})
+            if f.get('type')=='vad' and f['processed_unix_ms']>=self.start+3000:
+                f['probability']=.9
+            elif f.get('type')=='vad':
+                f['phase']='playback'
+        self.write(events)
+        self.assertEqual(viewer.inspect_recording(STEM)['vad_timeline']['loud_unvoiced'],[])
+
+    def test_captured_denied_and_stopped_wakes_are_not_missed(self):
+        # A wake word heard after the capture started is still a captured request.
+        events=self.missed_wake_events()
+        events.insert(1,{'event':'diagnostic','received_unix_ms':self.start+900,'frame':{'type':'capture_started','capture_id':'c','wake':False}})
+        events.insert(2,{'event':'diagnostic','received_unix_ms':self.start+3000,'frame':{'type':'endpoint','capture_id':'c','reason':'threshold','wake':False,'pause_ms':900,'speech_ms':1300}})
+        events.insert(3,{'event':'diagnostic','received_unix_ms':self.start+3500,'frame':{'type':'stt_completed','capture_id':'c','text':'Turn on the lamp.','text_chars':17}})
+        result=viewer.describe(STEM,events)['outcome']
+        self.assertFalse(result['missed_request'])
+        self.assertEqual(result['endpoints'],[{'reason':'threshold','speech_ms':1300}])
+        self.assertEqual(result['transcript'],'Turn on the lamp.')
+        denied=[json.loads(line) for line in (Path(__file__).parent/'fixtures'/'denied-wake.jsonl').read_text().splitlines()]
+        self.assertFalse(viewer.describe(STEM,denied)['outcome']['missed_request'])
+        stopped=self.missed_wake_events()
+        stopped.insert(-1,{'event':'recording_stopped','unix_ms':self.start+5000,'reason':'queue_full'})
+        self.assertFalse(viewer.describe(STEM,stopped)['outcome']['missed_request'])
+        active=self.missed_wake_events()[:-1]
+        self.assertFalse(viewer.describe(STEM,active)['outcome']['missed_request'])
+        conversation=[json.loads(line) for line in (Path(__file__).parent/'fixtures'/'conversation.jsonl').read_text().splitlines()]
+        result=viewer.describe(STEM,conversation)['outcome']
+        self.assertFalse(result['missed_request'])
+        self.assertEqual(result['captures'],2)
+        self.assertEqual(result['transcript'],'Tell me a story')
+
 
 class AuthTests(unittest.IsolatedAsyncioTestCase):
     async def asyncSetUp(self):

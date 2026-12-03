@@ -44,6 +44,18 @@ async function refresh(quiet=false){
  catch(e){if(!quiet)notice(e.message);}
  finally{refreshing=false;}
 }
+function outcomeLine(o){
+ if(!o)return '';
+ if(o.missed_request)return `Missed request · ${o.start_reason==='wake'?'woke':'heard'} with no capture`;
+ if(o.transcript)return `“${o.transcript}”`;
+ if(o.captures)return `${o.captures} capture${o.captures===1?'':'s'} · no transcript`;
+ return o.end_reason?`No capture · ${o.end_reason}`:'No capture yet';
+}
+function outcomeDetails(o){
+ if(!o)return [];
+ const endpoints=o.endpoints.map(e=>`${e.reason||'unknown'}${e.speech_ms!=null?` after ${Math.round(e.speech_ms)} ms speech`:''}`).join(', ');
+ return [['Started by',o.start_reason||'Unknown'],['Ended',o.end_reason||'Active'],['Capture',o.captures?`${o.captures} started`:'None'],['Endpoint',endpoints||'None'],['Transcript',o.transcript||'None']];
+}
 function recordingGroups(items){
  const days=new Map();
  const ordered=[...items].sort((a,b)=>(b.end||b.start)-(a.end||a.start)||b.start-a.start||a.id.localeCompare(b.id));
@@ -104,9 +116,9 @@ function renderList(){
    const deviceEl=group(dayEl,device,`${device} · ${items.length}`,'session-device',allItems);
    for(const r of items){
   let b=existing.get(r.id);
-  if(!b){b=node('button','session');b.dataset.id=r.id;b.append(node('strong'),node('small'),node('small'));b.onclick=()=>select(r.id);}
-  b.classList.toggle('active',current?.id===r.id);
-  const texts=[`Last activity ${date(r.end||r.start)}`,`Started ${date(r.start)}`,`${r.turn_count} exchanges · ${seconds((r.end-r.start)/1000)} · ${r.completion_reason||'Active'}`];
+  if(!b){b=node('button','session');b.dataset.id=r.id;b.append(node('strong'),node('small'),node('small'),node('small','outcome'));b.onclick=()=>select(r.id);}
+  b.classList.toggle('active',current?.id===r.id);b.classList.toggle('missed',!!r.outcome?.missed_request);
+  const texts=[`Last activity ${date(r.end||r.start)}`,`Started ${date(r.start)}`,`${r.turn_count} exchanges · ${seconds((r.end-r.start)/1000)} · ${r.completion_reason||'Active'}`,outcomeLine(r.outcome)];
   texts.forEach((text,j)=>{if(b.children[j].textContent!==text)b.children[j].textContent=text;});
    place(deviceEl,b);retained.add(b);
    }
@@ -150,6 +162,14 @@ async function select(id, updateURL=true){
 }
 function renderDiagnostics(r,gen){
  const section=$('#diagnostics');section.replaceChildren();
+ if(r.outcome){
+  section.append(node('h2','','Outcome'));
+  const facts=node('div','summary');for(const [label,value] of outcomeDetails(r.outcome)){const d=node('div');d.append(node('small','',label),node('strong','',value));facts.append(d);}section.append(facts);
+  if(r.outcome.missed_request){
+   const loud=(r.vad_timeline?.loud_unvoiced||[]).reduce((sum,[a,b])=>sum+b-a,0);
+   section.append(node('p','capture-warning',`Likely missed request: the device ${r.outcome.start_reason==='wake'?'woke':'heard the wake word'} but the server never started a capture, and the recording ended ${r.outcome.end_reason}. The user had to repeat the request.${loud?` Silero stayed below its speech threshold through ${seconds(loud)} of audio well above the energy threshold (shaded in the VAD timeline): the detector missed speech that was there.`:''}`));
+  }
+ }
  if(r.incomplete)section.append(node('p','capture-warning',r.recording_stopped?`Recording stopped: ${r.recording_stopped}. Later server activity may be missing.`:'Incomplete capture: the server log shows activity after this recording stopped. Missing exchanges here do not mean the server rejected the audio.'));
  if(r.elections?.length){
   section.append(node('h2','','Wake arbitration'));
@@ -166,6 +186,7 @@ function renderDiagnostics(r,gen){
   }
  }
  if(r.vad?.blocks){section.append(node('p','helper',`VAD: ${r.vad.blocks} blocks · ${r.vad.accepted} onsets accepted · peak speech probability ${r.vad.max_probability.toFixed(3)} · longest speech run ${r.vad.max_speech_ms} ms`));section.append(node('p','helper',Object.entries(r.vad.reasons).map(([reason,count])=>`${reason}: ${count}`).join(' · ')));}
+ if(r.vad_timeline?.blocks.length)section.append(vadTimeline(r));
  if(r.activity?.length){
   section.append(node('h2','','Capture and transcription'));
   const list=node('div','inspector');for(const event of r.activity){const line=node('p','helper');line.append(node('strong','',`${date(event.time)} · ${event.stage} · ${event.source}`),node('br'),node('span','',typeof event.detail==='string'?event.detail:JSON.stringify(event.detail)));list.append(line);}section.append(list);
@@ -176,6 +197,47 @@ function renderDiagnostics(r,gen){
  }
 }
 
+function vadTimeline(r){
+ const v=r.vad_timeline,box=node('div','inspector');
+ box.append(node('h2','','VAD timeline'));
+ const duration=Math.max((r.end-r.start)/1000,...v.blocks.map(b=>b[0]),.1);
+ box.append(node('p','helper',v.loud_unvoiced.length?`Loud but not voiced (shaded): ${v.loud_unvoiced.map(([a,b])=>`${seconds(a)}–${seconds(b)}`).join(', ')}. Energy at least 1.5× the threshold outside reply playback while Silero stays below its speech threshold. Click a graph to inspect the microphone there.`:'No loud-but-not-voiced stretches. Click a graph to inspect the microphone there.'));
+ const energy=plot(box,'vad-energy','RMS','1'),probability=plot(box,'vad-probability','1.0','0');
+ energy.setAttribute('aria-label','Block RMS and energy threshold, log scale');probability.setAttribute('aria-label','Silero speech probability per block');
+ const labels=node('div','x-labels');labels.append(node('span','','0s'),node('span','',seconds(duration)));box.append(labels);
+ const readout=node('p','helper vad-readout','Hover a graph for block values.');
+ const stats=node('div','stats');stats.append(node('span','legend','Block RMS'),node('span','threshold','Energy threshold'),node('span','peak','Silero probability'),node('span','playback','Reply playback'),node('span','loud','Loud but not voiced'),node('span','marker','Events'));
+ box.append(stats,readout);
+ // Blocks arrive in bursts; a gap longer than this is a pause in VAD diagnostics, not a slope.
+ const gap=.5,playback=[];
+ for(let i=0;i<v.blocks.length;i++){const b=v.blocks[i],last=playback.at(-1);if(!b[4])continue;if(last&&v.blocks[i-1]?.[4]&&b[0]-last[1]<=gap)last[1]=b[0]+.032;else playback.push([b[0],b[0]+.032]);}
+ const x=(t,w)=>Math.max(0,t)/duration*w,logY=(value,h)=>h-Math.log10(Math.max(1,value))/Math.log10(32768)*h;
+ function backdrop(canvas){
+  const ctx=size(canvas),w=canvas.width,h=canvas.height,ratio=window.devicePixelRatio||1;
+  ctx.fillStyle='#10151c';ctx.fillRect(0,0,w,h);
+  ctx.fillStyle='rgba(161,173,189,.12)';for(const [a,b] of playback)ctx.fillRect(x(a,w),0,Math.max(1,x(b,w)-x(a,w)),h);
+  ctx.fillStyle='rgba(255,111,97,.28)';for(const [a,b] of v.loud_unvoiced)ctx.fillRect(x(a,w),0,Math.max(2,x(b,w)-x(a,w)),h);
+  ctx.lineWidth=ratio;ctx.font=`${11*ratio}px sans-serif`;
+  v.markers.forEach((m,i)=>{const mx=x(m.time,w);ctx.strokeStyle='#edf1f5';ctx.globalAlpha=.55;ctx.beginPath();ctx.moveTo(mx,0);ctx.lineTo(mx,h);ctx.stroke();ctx.globalAlpha=1;if(canvas===energy){ctx.fillStyle='#edf1f5';ctx.fillText(m.label,Math.min(mx+3*ratio,w-ctx.measureText(m.label).width-2),(12+i%3*13)*ratio);}});
+  return {ctx,w,h,ratio};
+ }
+ function line(ctx,color,points,ratio,dash=[]){ctx.beginPath();ctx.strokeStyle=color;ctx.lineWidth=1.5*ratio;ctx.setLineDash(dash);points.forEach(([px,py,t],i)=>i&&t-points[i-1][2]<=gap?ctx.lineTo(px,py):ctx.moveTo(px,py));ctx.stroke();ctx.setLineDash([]);}
+ function draw(){
+  let {ctx,w,h,ratio}=backdrop(energy);
+  line(ctx,'#77e2c4',v.blocks.map(b=>[x(b[0],w),logY(b[2],h),b[0]]),ratio);
+  line(ctx,'#ffcf91',v.blocks.map(b=>[x(b[0],w),logY(b[3],h),b[0]]),ratio,[4*ratio,3*ratio]);
+  ({ctx,w,h,ratio}=backdrop(probability));
+  ctx.strokeStyle='#27313e';ctx.beginPath();ctx.moveTo(0,h/2);ctx.lineTo(w,h/2);ctx.stroke();
+  line(ctx,'#bba5ff',v.blocks.map(b=>[x(b[0],w),h-b[1]*h,b[0]]),ratio);
+  ctx.fillStyle='#77e2c4';for(const b of v.blocks)if(b[5])ctx.fillRect(x(b[0],w)-2*ratio,h-b[1]*h-2*ratio,4*ratio,4*ratio);
+ }
+ for(const c of [energy,probability]){
+  c.onmousemove=e=>{const rect=c.getBoundingClientRect(),t=(e.clientX-rect.left)/rect.width*duration;let best=v.blocks[0];for(const b of v.blocks)if(Math.abs(b[0]-t)<Math.abs(best[0]-t))best=b;readout.textContent=`${seconds(best[0])} · RMS ${best[2]} · threshold ${best[3]} · probability ${best[1].toFixed(3)}${best[4]?' · playback':''}${best[5]?' · accepted':''}`;};
+  c.onclick=e=>{const rect=c.getBoundingClientRect(),t=(e.clientX-rect.left)/rect.width*duration;$('#window-start').value=Math.max(0,t-1).toFixed(1);$('#window-form').closest('details').open=true;$('#window-form').requestSubmit();$('#window-form').scrollIntoView({block:'nearest'});};
+ }
+ requestAnimationFrame(draw);const resize=new ResizeObserver(draw);resize.observe(box);resizeObservers.push(resize);
+ return box;
+}
 function bubble(role,text,t,id,interrupted=false){
  const b=node('article',`bubble ${role}`),identity=node('div','identity');identity.append(node('strong','',role==='user'?'Microphone / You':`Assistant${interrupted?' · interrupted':''}`),node('time','',date(t)));b.append(identity);if(text)b.append(node('div','text',text));b.title=`Turn ${id}`;return b;
 }

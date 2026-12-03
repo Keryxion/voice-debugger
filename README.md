@@ -27,6 +27,21 @@ Select a recording to see conversation bubbles with microphone and reply playbac
 this reply** to compare echo against reply audio. The microphone window also covers captured context and failed attempts
 with no transcripts. Expand the JSONL timeline for the original events.
 
+Each recording shows its outcome in the sidebar and above the diagnostics: what started it,
+how it ended, how many captures started, each endpoint's reason and speech duration, and the
+transcript. A recording that started from a wake (or a client `heard`) and ended with no capture,
+for example `wake_timeout`, is flagged **Missed request**: the device was listening, but the server
+never captured the request. Denied wakes, mute and stopped or incomplete recordings are not flagged.
+
+The **VAD timeline** plots each Silero block's RMS against the energy threshold (log scale) and its
+speech probability, at the block's processing time, with wake, `heard`, client state, capture,
+endpoint and end markers. Reply playback is shaded grey. **Loud but not voiced** stretches are shaded
+red: blocks outside playback at 1.5× the energy threshold or more, while the probability stays below
+the speech threshold, joined across gaps of up to 500 ms and lasting at least the minimum speech
+duration. In a missed request this is the sign of a detector that did not hear speech that was there;
+music produces it too, so it does not flag a recording by itself. Click the timeline to inspect the
+microphone at that time.
+
 Wake arbitration lists candidate confidence, volume and detection time, with the winner and
 ranking input that decided the election. Volume-led elections also show raw dBFS, the configured
 per-device correction, adjusted dBFS, confidence bonus and final composite score. Capture diagnostics show VAD acceptance/rejection,
