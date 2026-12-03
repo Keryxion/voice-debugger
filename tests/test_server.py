@@ -1,6 +1,7 @@
 import importlib.util
 import io
 import json
+import os
 from pathlib import Path
 import tempfile
 import unittest
@@ -225,6 +226,129 @@ class AudioTests(unittest.TestCase):
         self.assertFalse(result['missed_request'])
         self.assertEqual(result['captures'],2)
         self.assertEqual(result['transcript'],'Tell me a story')
+
+
+def uncached_listing():
+    """The listing before summaries were cached: every JSONL parsed on every call."""
+    results = []
+    for p in viewer.ROOT.glob('input-*.jsonl'):
+        if not viewer.ID.fullmatch(p.stem) or p.is_symlink():
+            continue
+        try:
+            item = viewer.describe(p.stem, viewer.timeline(p.stem))
+            item['turn_count'] = len(item.pop('turns'))
+            results.append(item)
+        except (OSError, KeyError, StopIteration, web.HTTPException):
+            continue
+    return sorted(results, key=lambda x: x['start'], reverse=True)
+
+
+def synthetic_set(root, n, ended=True):
+    stem = f'input-{n:032x}'
+    start = 1800000000000 + n * 60000
+    events = [{'event': 'recording_started', 'unix_ms': start, 'rate': 16000, 'output_rate': 24000,
+               'vad': 'synthetic', 'device_name': f'Synthetic device {n % 3}', 'session_id': f'synthetic-{n}',
+               'reason': 'wake'},
+              {'event': 'diagnostic', 'unix_ms': start + 500,
+               'frame': {'type': 'capture_started', 'capture_id': f'c{n}', 'wake': True}},
+              {'event': 'diagnostic', 'unix_ms': start + 1500,
+               'frame': {'type': 'turn_started', 'turn_id': f't{n}', 'capture_id': f'c{n}', 'source': 'speech'}},
+              {'event': 'diagnostic', 'unix_ms': start + 1600,
+               'frame': {'type': 'stt_completed', 'text': f'synthetic request {n}'}}]
+    if ended:
+        events.append({'event': 'recording_ended', 'unix_ms': start + 3000, 'reason': 'standby'})
+    (root / (stem + '.jsonl')).write_text(''.join(json.dumps(e) + '\n' for e in events))
+    return stem
+
+
+class ListingCacheTests(unittest.TestCase):
+    COUNT = 1000
+
+    def setUp(self):
+        self.tmp = tempfile.TemporaryDirectory()
+        self.root = Path(self.tmp.name)
+        self.stems = [synthetic_set(self.root, n, ended=n % 10 != 0) for n in range(self.COUNT)]
+        (self.root / 'input-not-a-recording.jsonl').write_text('{}\n')
+        (self.root / f'input-{"f" * 32}.jsonl').write_text('{"event": "audio"}\n')  # Unparseable: no start.
+        self.root_patch = patch.object(viewer, 'ROOT', self.root)
+        self.root_patch.start()
+        viewer._summaries.clear()
+        self.parse = patch.object(viewer, 'timeline', wraps=viewer.timeline)
+        self.parsed = self.parse.start()
+
+    def tearDown(self):
+        self.parse.stop();self.root_patch.stop();self.tmp.cleanup();viewer._summaries.clear()
+
+    def parsed_stems(self):
+        stems = [c.args[0] for c in self.parsed.call_args_list]
+        self.parsed.reset_mock()
+        return stems
+
+    def test_unchanged_sets_are_not_parsed_again(self):
+        first = viewer.list_recordings()
+        self.assertEqual(len(first), self.COUNT)
+        self.assertEqual(len(self.parsed_stems()), self.COUNT + 1)
+        second = viewer.list_recordings()
+        self.assertEqual(self.parsed_stems(), [])
+        self.assertEqual(second, first)
+        self.assertEqual(second, uncached_listing())
+
+    def test_changed_set_is_parsed_again(self):
+        viewer.list_recordings();self.parsed_stems()
+        active = self.stems[10]
+        with (self.root / (active + '.jsonl')).open('a') as f:
+            f.write(json.dumps({'event': 'recording_ended', 'unix_ms': 1800000000000 + 10 * 60000 + 9000,
+                                'reason': 'standby'}) + '\n')
+        touched = self.root / (self.stems[11] + '.jsonl')
+        os.utime(touched, ns=(touched.stat().st_atime_ns, touched.stat().st_mtime_ns + 1000))
+        listing = viewer.list_recordings()
+        self.assertEqual(sorted(self.parsed_stems()), sorted([active, self.stems[11]]))
+        entry = next(item for item in listing if item['id'] == active)
+        self.assertFalse(entry['active'])
+        self.assertEqual(entry['completion_reason'], 'standby')
+        self.assertEqual(listing, uncached_listing())
+
+    def test_replaced_set_is_parsed_again(self):
+        viewer.list_recordings();self.parsed_stems()
+        path = self.root / (self.stems[5] + '.jsonl')
+        replacement = self.root / 'replacement.tmp'
+        replacement.write_text(path.read_text().replace('synthetic request 5', 'synthetic request X'))
+        os.utime(replacement, ns=(path.stat().st_atime_ns, path.stat().st_mtime_ns))
+        os.replace(replacement, path)
+        listing = viewer.list_recordings()
+        self.assertEqual(self.parsed_stems(), [self.stems[5]])
+        self.assertEqual(listing, uncached_listing())
+
+    def test_deleted_and_expired_sets_are_dropped(self):
+        viewer.list_recordings()
+        viewer.delete_recording(self.stems[3])
+        (self.root / (self.stems[4] + '.jsonl')).unlink()
+        self.parsed_stems()
+        listing = viewer.list_recordings()
+        self.assertEqual(self.parsed_stems(), [])
+        ids = {item['id'] for item in listing}
+        self.assertNotIn(self.stems[3], ids)
+        self.assertNotIn(self.stems[4], ids)
+        self.assertEqual(len(listing), self.COUNT - 2)
+        self.assertTrue((self.root / 'deleted' / (self.stems[3] + '.jsonl')).exists())
+        self.assertNotIn(self.root / (self.stems[3] + '.jsonl'), viewer._summaries)
+        self.assertNotIn(self.root / (self.stems[4] + '.jsonl'), viewer._summaries)
+        self.assertEqual(listing, uncached_listing())
+
+    def test_new_set_and_symlink(self):
+        viewer.list_recordings();self.parsed_stems()
+        added = synthetic_set(self.root, self.COUNT)
+        link = self.root / f'input-{"e" * 32}.jsonl'
+        link.symlink_to(self.root / (self.stems[0] + '.jsonl'))
+        listing = viewer.list_recordings()
+        self.assertEqual(self.parsed_stems(), [added])
+        self.assertEqual(listing[0]['id'], added)
+        self.assertNotIn(link.stem, {item['id'] for item in listing})
+        self.assertEqual(listing, uncached_listing())
+
+    def test_returned_entries_do_not_alias_the_cache(self):
+        viewer.list_recordings()[0]['device'] = 'changed by a caller'
+        self.assertEqual(viewer.list_recordings(), uncached_listing())
 
 
 class AuthTests(unittest.IsolatedAsyncioTestCase):

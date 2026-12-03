@@ -6,7 +6,9 @@ import json
 import os
 from pathlib import Path
 import re
+import stat
 import struct
+import threading
 import wave
 
 from aiohttp import ClientSession, ClientTimeout, web
@@ -189,17 +191,44 @@ def vad_timeline(start, events):
     return {'blocks': blocks, 'loud_unvoiced': loud, 'markers': markers}
 
 
+def summarize(stem):
+    """One sidebar entry, or None when the JSONL cannot be described yet."""
+    try:
+        item = describe(stem, timeline(stem))
+    except (OSError, KeyError, StopIteration, web.HTTPException):
+        return None
+    item['turn_count'] = len(item.pop('turns'))
+    return item
+
+
+# Sidebar entries by path, with the (inode, size, mtime_ns) they were parsed at. The page
+# re-polls the listing, and with ~1000 recordings parsing every JSONL each time costs
+# seconds; finished recordings never change, so only new or growing files are parsed again.
+_summaries = {}
+_summaries_lock = threading.Lock()
+
+
 def list_recordings():
-    results = []
-    for p in ROOT.glob('input-*.jsonl'):
-        if not ID.fullmatch(p.stem) or p.is_symlink():
-            continue
-        try:
-            item = describe(p.stem, timeline(p.stem))
-            item['turn_count'] = len(item.pop('turns'))
-            results.append(item)
-        except (OSError, KeyError, StopIteration, web.HTTPException):
-            continue
+    with _summaries_lock:
+        seen = {}
+        for p in ROOT.glob('input-*.jsonl'):
+            if not ID.fullmatch(p.stem):
+                continue
+            try:
+                st = p.lstat()
+            except OSError:
+                continue
+            if not stat.S_ISREG(st.st_mode):
+                continue  # Symlinks are never listed or followed.
+            key = (st.st_ino, st.st_size, st.st_mtime_ns)
+            cached = _summaries.get(p)
+            # Stat before parsing: a write that lands mid-parse changes the key, so the
+            # next listing parses the file again rather than keeping a stale entry.
+            seen[p] = cached if cached and cached[0] == key else (key, summarize(p.stem))
+        # Files deleted, moved to deleted/ or expired by retention are forgotten.
+        _summaries.clear()
+        _summaries.update(seen)
+        results = [dict(item) for _, item in seen.values() if item is not None]
     return sorted(results, key=lambda x: x['start'], reverse=True)
 
 

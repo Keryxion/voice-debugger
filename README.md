@@ -155,6 +155,9 @@ To remove, delete the viewer's Traefik configuration and disable the user servic
   Clipping counts absolute sample values at or above 0.999 full scale.
 - Files remain subject to the recorder's retention rules. The sidebar updates automatically;
   reselect a recording to update a conversation still being captured.
+- The listing keeps each recording's sidebar summary in memory, keyed by the JSONL's inode,
+  size and modification time, so a poll parses only new or changed recordings; entries for
+  files that were deleted, moved to `deleted/` or expired are dropped. A restart starts empty.
 
 ## Verification
 
