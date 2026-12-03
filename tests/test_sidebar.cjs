@@ -43,3 +43,14 @@ test('empty lists and recordings without an end time',()=>{
  delete item.end;
  assert.equal(plain([item])[0].key,'2026-11-28');
 });
+
+const outcome=vm.runInNewContext(`${source.slice(source.indexOf('function outcomeLine('),source.indexOf('function outcomeDetails('))}; outcomeLine`);
+
+test('sidebar outcome flags a wake that ended without a capture',()=>{
+ const base={start_reason:'wake',end_reason:'wake_timeout',captures:0,endpoints:[],transcript:'',missed_request:true};
+ assert.equal(outcome(base),'Missed request · woke with no capture');
+ assert.equal(outcome({...base,missed_request:false,captures:1,transcript:'Turn on the lamp.'}),'“Turn on the lamp.”');
+ assert.equal(outcome({...base,missed_request:false,captures:1}),'1 capture · no transcript');
+ assert.equal(outcome({...base,missed_request:false,end_reason:'wake_denied'}),'No capture · wake_denied');
+ assert.equal(outcome(undefined),'');
+});

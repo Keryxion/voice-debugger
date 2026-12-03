@@ -22,6 +22,10 @@ if WEBUI_PATH and (not WEBUI_PATH.startswith('/') or WEBUI_PATH.startswith('//')
     raise ValueError('WEBUI_PATH must be a same-origin URL path')
 ID = re.compile(r'input-[a-f0-9]{32}\Z')
 MAX_CLIP_SECONDS = 120
+INCOMPLETE = ('writer_error', 'recording_unavailable', 'max_age')
+BLOCK_MS = 32  # A Silero block is 512 samples at 16 kHz.
+LOUD_FACTOR = 1.5
+LOUD_GAP_MS = 500
 
 
 def recording_path(stem, suffix):
@@ -110,7 +114,79 @@ def describe(stem, events):
     return {'id': stem, 'session_id': meta['session_id'], 'device': meta.get('device_name') or 'Unnamed device',
             'detector': meta['vad'], 'rate': meta['rate'], 'output_rate': meta['output_rate'],
             'start': start, 'end': end, 'events': len(events), 'turns': list(turns.values()),
-            'active': ended is None, 'completion_reason': ended.get('reason') if ended else None}
+            'active': ended is None, 'completion_reason': ended.get('reason') if ended else None,
+            'outcome': outcome(meta, ended, events)}
+
+
+def outcome(meta, ended, events):
+    """What the activation led to, and whether a wake ended without any capture."""
+    diagnostics = [frame_of(e) for e in events if e.get('event') == 'diagnostic']
+    claims = [frame_of(e) for e in events if e.get('event') == 'client' and frame_of(e).get('type') in ('wake', 'heard')]
+    denied = any(e.get('event') == 'server' and frame_of(e).get('type') == 'wake_deny' for e in events)
+    stopped = any(e.get('event') == 'recording_stopped' for e in events)
+    captures = sum(f.get('type') == 'capture_started' for f in diagnostics)
+    texts = [f.get('text') for f in diagnostics if f.get('type') == 'stt_completed' and f.get('text')]
+    if not texts:
+        texts = [f.get('text') for f in diagnostics
+                 if f.get('type') == 'transcript' and f.get('role') == 'user' and f.get('text')]
+    end_reason = ended.get('reason') if ended else None
+    woke = meta.get('reason') == 'wake' or bool(claims)
+    return {'start_reason': meta.get('reason'), 'end_reason': end_reason, 'woke': woke,
+            'captures': captures,
+            'endpoints': [{'reason': f.get('reason'), 'speech_ms': f.get('speech_ms')}
+                          for f in diagnostics if f.get('type') == 'endpoint'],
+            'transcript': ' / '.join(texts),
+            # A wake the device acted on (it turned green) but the server never captured:
+            # the user has to repeat the request.
+            'missed_request': bool(ended) and woke and not captures and not denied and not stopped
+                              and end_reason not in ('wake_denied', 'mute', *INCOMPLETE)}
+
+
+def vad_timeline(start, events):
+    """Per-block Silero probability against energy, with activation markers.
+
+    Blocks are placed at `processed_unix_ms`; the row time is when a batch was written.
+    """
+    blocks, stretches, run = [], [], None
+    for e in events:
+        f = frame_of(e)
+        if e.get('event') != 'diagnostic' or f.get('type') != 'vad':
+            continue
+        t = (f.get('processed_unix_ms') or stamp(e)) - start
+        p, rms, threshold = f.get('probability') or 0, f.get('rms') or 0, f.get('threshold') or 0
+        playback = f.get('phase') == 'playback'
+        blocks.append([round(t / 1000, 3), round(p, 4), round(rms, 1), round(threshold, 1), int(playback),
+                       int(bool(f.get('accepted')))])
+        # Loud but not voiced: energy well above the gate, outside reply playback,
+        # while Silero stays below its speech threshold. Short gaps between syllables join a run.
+        if p >= (f.get('speech_threshold') or .5):
+            run = None
+        elif not playback and threshold and rms >= LOUD_FACTOR * threshold:
+            if run and t - run['last'] <= LOUD_GAP_MS:
+                run['last'] = t
+                run['blocks'] += 1
+            else:
+                run = {'first': t, 'last': t, 'blocks': 1, 'min_ms': f.get('min_speech_ms') or 250}
+                stretches.append(run)
+    loud = [[round(r['first'] / 1000, 3), round((r['last'] + BLOCK_MS) / 1000, 3)]
+            for r in stretches if r['blocks'] * BLOCK_MS >= r['min_ms']]
+    markers = []
+    for e in events:
+        f, kind = frame_of(e), frame_of(e).get('type')
+        if e.get('event') == 'client' and kind in ('wake', 'heard'):
+            label = kind
+        elif e.get('event') == 'client' and kind == 'state' and f.get('state'):
+            label = f['state']
+        elif e.get('event') == 'diagnostic' and kind == 'capture_started':
+            label = 'capture'
+        elif e.get('event') == 'diagnostic' and kind == 'endpoint':
+            label = f"endpoint {f.get('reason') or ''}".strip()
+        elif e.get('event') == 'recording_ended':
+            label = f"ended {e.get('reason') or ''}".strip()
+        else:
+            continue
+        markers.append({'time': round((stamp(e) - start) / 1000, 3), 'kind': kind or e['event'], 'label': label})
+    return {'blocks': blocks, 'loud_unvoiced': loud, 'markers': markers}
 
 
 def list_recordings():
@@ -328,8 +404,8 @@ def inspect_recording(stem):
     result['elections'] = elections
     result['activations'] = activations
     result['recording_stopped'] = next((e.get('reason') for e in events if e.get('event') == 'recording_stopped'), None)
-    result['incomplete'] = bool(result['recording_stopped']) or result['completion_reason'] in (
-        'writer_error', 'recording_unavailable', 'max_age')
+    result['incomplete'] = bool(result['recording_stopped']) or result['completion_reason'] in INCOMPLETE
+    result['vad_timeline'] = vad_timeline(result['start'], events)
     return result
 
 
