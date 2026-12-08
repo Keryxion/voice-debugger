@@ -89,3 +89,24 @@ test('leaving a collection invalidates its pending response',async()=>{
  pending[0].resolve([{id:'old'}]);await load;
  assert.equal(context.renders.length,0);
 });
+
+for(const method of ['DELETE','POST']){
+ test(`${method} completion cannot reopen the library after navigation`,async()=>{
+  const {context,pending}=libraryHarness();
+  let refreshes=0;context.showNegatives=async()=>{refreshes++;};
+  vm.runInContext(source.slice(source.indexOf('async function libraryAction('),source.indexOf('async function showNegatives(')),context);
+  const action=context.libraryAction('negative-samples','api/test',method);
+  context.generation++;
+  context.$('#negative-library').hidden=true;
+  pending[0].resolve({});await action;
+  assert.equal(refreshes,0);
+ });
+ test(`${method} completion refreshes the library while it is still selected`,async()=>{
+  const {context,pending}=libraryHarness();
+  let refreshes=0;context.showNegatives=async()=>{refreshes++;};
+  vm.runInContext(source.slice(source.indexOf('async function libraryAction('),source.indexOf('async function showNegatives(')),context);
+  const action=context.libraryAction('negative-samples','api/test',method);
+  pending[0].resolve({});await action;
+  assert.equal(refreshes,1);
+ });
+}

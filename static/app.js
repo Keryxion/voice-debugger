@@ -304,6 +304,11 @@ window.addEventListener('popstate',openRecordingURL);
 refresh().then(openRecordingURL);
 
 let negativeSamples=[];
+async function libraryAction(folder,url,method){
+ const requestGeneration=generation;
+ await api(url,{method,headers:{'X-Requested-With':'XMLHttpRequest'}});
+ if(requestGeneration===generation&&folder===libraryFolder&&!$('#negative-library').hidden)await showNegatives();
+}
 async function showNegatives(){
  clearSelection();
  const folder=libraryFolder,requestGeneration=generation;
@@ -334,12 +339,13 @@ function renderNegatives(){
    for(const filename of ['microphone.wav',...(s.files||[])]){
     const label=filename==='microphone.wav'?'Wake microphone':'Assistant reply';
     const player=node('audio');player.controls=true;player.preload='none';player.src=`api/${folder}/${s.id}/${filename}`;
+    player.onplay=()=>document.querySelectorAll('audio').forEach(a=>{if(a!==player)a.pause();});
     card.append(node('p','',label),player);
     const link=node('a','sample-download','Download WAV');link.href=player.src;link.download=`${s.id}-${filename}`;card.append(link);
    }
    const metadata=node('a','sample-download','Download report');metadata.href=`api/${folder}/${s.id}/report.json`;metadata.download=`${s.id}.json`;card.append(metadata);
    const remove=node('button','danger','Delete negative sample');
-   remove.onclick=async()=>{try{await api(`api/${folder}/${s.id}`,{method:'DELETE',headers:{'X-Requested-With':'XMLHttpRequest'}});if(libraryFolder===folder)await showNegatives();}catch(e){notice(e.message);}};
+   remove.onclick=async()=>{try{await libraryAction(folder,`api/${folder}/${s.id}`,'DELETE');}catch(e){notice(e.message);}};
    card.append(remove);list.append(card);continue;
   }
 
@@ -359,11 +365,11 @@ function renderNegatives(){
   const folder=libraryFolder;
   if(folder==='negative-samples'){card.append(node('p','helper','No saved negative capture: the target was unavailable or was the reporting turn.'));list.append(card);continue;}
   const exportButton=node('button','',s.exported?'Export again':'Export audio');exportButton.disabled=!s.available;
-  exportButton.onclick=async()=>{exportButton.disabled=true;try{await api(`api/${folder}/${s.id}/export`,{method:'POST',headers:{'X-Requested-With':'XMLHttpRequest'}});await showNegatives();}catch(e){notice(e.message);exportButton.disabled=false;}};
+  exportButton.onclick=async()=>{exportButton.disabled=true;try{await libraryAction(folder,`api/${folder}/${s.id}/export`,'POST');}catch(e){notice(e.message);exportButton.disabled=false;}};
   card.append(exportButton);
   if(s.exported){const link=node('a','sample-download','Download ZIP');link.href=`api/${folder}/${s.id}/download`;link.download=`${s.id}.zip`;card.append(link);}
   const remove=node('button','danger','Delete export');remove.disabled=!s.exported;
-  remove.onclick=async()=>{try{await api(`api/${folder}/${s.id}`,{method:'DELETE',headers:{'X-Requested-With':'XMLHttpRequest'}});await showNegatives();}catch(e){notice(e.message);}};
+  remove.onclick=async()=>{try{await libraryAction(folder,`api/${folder}/${s.id}`,'DELETE');}catch(e){notice(e.message);}};
   card.append(remove);list.append(card);
  }
 }

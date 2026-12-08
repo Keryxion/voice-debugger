@@ -1,4 +1,6 @@
 import importlib.util
+import asyncio
+import threading
 import io
 import json
 import os
@@ -504,6 +506,42 @@ class AuthTests(unittest.IsolatedAsyncioTestCase):
                 parts = manifest['turns'][0]['output_clips']
                 self.assertEqual(len(parts), 2)
                 self.assertNotEqual(archive.read(parts[0]), archive.read(parts[1]))
+
+    async def test_delete_waits_for_earlier_export_and_prevents_republication(self):
+        self.status['logged_in'] = True
+        with tempfile.TemporaryDirectory() as folder, patch.object(viewer, 'ROOT', Path(folder)):
+            cid = 'f' * 32
+            destination = Path(folder) / 'to-review' / (cid + '.zip')
+            destination.parent.mkdir()
+            destination.write_bytes(b'old export')
+            started, deleting = asyncio.Event(), asyncio.Event()
+            release = threading.Event()
+            loop = asyncio.get_running_loop()
+            original_change = viewer.archive_change
+            def rebuild(collection, capture_id):
+                loop.call_soon_threadsafe(started.set)
+                if not release.wait(5):
+                    raise TimeoutError('test did not release export')
+                destination.write_bytes(b'rebuilt export')
+                return destination
+            async def observe(request, operation, *args):
+                if operation is viewer.delete_saved:
+                    deleting.set()
+                return await original_change(request, operation, *args)
+            headers = {'X-Requested-With': 'XMLHttpRequest'}
+            tasks = []
+            with patch.object(viewer, 'export_saved', rebuild), patch.object(viewer, 'archive_change', observe):
+                try:
+                    tasks.append(asyncio.create_task(self.client.post(f'/api/to-review/{cid}/export', headers=headers)))
+                    await asyncio.wait_for(started.wait(), 3)
+                    tasks.append(asyncio.create_task(self.client.delete(f'/api/to-review/{cid}', headers=headers)))
+                    await asyncio.wait_for(deleting.wait(), 3)
+                    self.assertFalse(tasks[1].done())
+                finally:
+                    release.set()
+                    responses = await asyncio.gather(*tasks)
+                self.assertEqual([r.status for r in responses], [200, 200])
+                self.assertFalse(destination.exists())
 
     async def test_report_cannot_export_itself_as_a_negative(self):
         self.status['logged_in'] = True

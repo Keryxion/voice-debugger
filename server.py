@@ -700,10 +700,21 @@ async def negatives(request):
     return web.json_response(await asyncio.to_thread(list_saved, request.match_info['collection']))
 
 
+async def archive_change(request, operation, *args):
+    # Wait asynchronously: DELETE must finish after any export already rebuilding that ZIP.
+    async with request.app['archive_lock']:
+        worker = asyncio.create_task(asyncio.to_thread(operation, *args))
+        try:
+            return await asyncio.shield(worker)
+        except asyncio.CancelledError:
+            await asyncio.gather(worker, return_exceptions=True)
+            raise
+
+
 async def export_sample(request):
     if request.headers.get('X-Requested-With') != 'XMLHttpRequest':
         raise web.HTTPForbidden()
-    path = await asyncio.to_thread(export_saved, request.match_info['collection'], request.match_info['capture_id'])
+    path = await archive_change(request, export_saved, request.match_info['collection'], request.match_info['capture_id'])
     return web.json_response({'exported': True, 'file': path.name})
 
 
@@ -712,22 +723,26 @@ async def negative_file(request):
     return web.FileResponse(path, headers={'Content-Disposition': f'attachment; filename="{path.name}"'})
 
 
+def delete_saved(collection, capture_id):
+    if collection == 'negative-samples':
+        try:
+            shutil.rmtree(preserved_path(capture_id))
+        except FileNotFoundError:
+            pass
+    else:
+        export_path(collection, capture_id).unlink(missing_ok=True)
+
+
 async def delete_negative(request):
     if request.headers.get('X-Requested-With') != 'XMLHttpRequest':
         raise web.HTTPForbidden()
-    if request.match_info['collection'] == 'negative-samples':
-        try:
-            await asyncio.to_thread(shutil.rmtree, preserved_path(request.match_info['capture_id']))
-        except FileNotFoundError:
-            pass
-        return web.json_response({'deleted': True})
-    path = export_path(request.match_info['collection'], request.match_info['capture_id'])
-    await asyncio.to_thread(path.unlink, missing_ok=True)
+    await archive_change(request, delete_saved, request.match_info['collection'], request.match_info['capture_id'])
     return web.json_response({'deleted': True})
 
 
 def create_app():
     app = web.Application(middlewares=[auth])
+    app['archive_lock'] = asyncio.Lock()
     app.cleanup_ctx.append(lifecycle)
     app.router.add_get('/api/{collection:negative-samples|to-review}', negatives)
     app.router.add_post('/api/{collection:negative-samples|to-review}/{capture_id}/export', export_sample)
