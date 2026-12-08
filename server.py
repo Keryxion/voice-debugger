@@ -1,5 +1,6 @@
 """Interaction viewer. Authentication is delegated to the local Hermes WebUI."""
 import asyncio
+from concurrent.futures import ThreadPoolExecutor
 import io
 from html import escape
 import json
@@ -506,9 +507,14 @@ async def raw(request):
 
 
 async def lifecycle(app):
-    async with ClientSession(timeout=ClientTimeout(total=5), cookie_jar=__import__('aiohttp').DummyCookieJar()) as http:
-        app['http'] = http
-        yield
+    app['export_executor'] = ThreadPoolExecutor(max_workers=1, thread_name_prefix='review-export')
+    try:
+        async with ClientSession(timeout=ClientTimeout(total=5), cookie_jar=__import__('aiohttp').DummyCookieJar()) as http:
+            app['http'] = http
+            yield
+    finally:
+        # Active handlers drain their shielded work; cleanup never blocks the event loop.
+        app['export_executor'].shutdown(wait=False, cancel_futures=True)
 
 
 async def index(request):
@@ -648,49 +654,45 @@ def export_saved(collection, capture_id):
     turns = selected_turns(marker, rows)
     if not turns:
         raise web.HTTPConflict(text='No eligible turns remain. The report turn is excluded from negative samples.')
-    buffer = io.BytesIO()
-    with zipfile.ZipFile(buffer, 'w', zipfile.ZIP_DEFLATED) as archive:
-        manifest = {'marker': marker, 'turns': [], 'review_window_seconds': 300 if kind == 'review_requested' else None}
-        for turn in turns:
-            stem = turn['recording']
-            events = timeline(stem)
-            start = turn['start_ms']
-            end = turn['user_end_ms']
-            start = max(start, marker['unix_ms'] - 300000)
-            entry = dict(turn)
-            reply_start = turn['user_end_ms']
-            if kind == 'review_requested':
-                reply_start = max(reply_start, marker['unix_ms'] - 300000)
-            output_sources = turn.get('recordings', [stem])
-            jobs = [('input', stem, start, end, None, '')]
-            jobs += [('output', source, reply_start, turn['end_ms'], turn['turn_id'],
-                      f'-{i}' if len(output_sources) > 1 else '') for i, source in enumerate(output_sources)]
-            output_clips = []
-            for direction, source, first, last, tid, suffix in jobs:
-                samples, rate, _ = clip(source, direction, first, last, tid, max_seconds=300)
-                if not len(samples):
-                    continue
-                data = io.BytesIO()
-                with wave.open(data, 'wb') as wav:
-                    wav.setnchannels(1); wav.setsampwidth(2); wav.setframerate(rate)
-                    wav.writeframes(samples.astype('<i2').tobytes())
-                name = f"{len(manifest['turns']):03d}-{direction}{suffix}.wav"
-                archive.writestr(name, data.getvalue())
-                if direction == 'input':
-                    entry['input_clip'] = name
-                else:
-                    output_clips.append(name)
-            entry['output_clips'] = output_clips
-            if len(output_clips) == 1:
-                entry['output_clip'] = output_clips[0]
-            manifest['turns'].append(entry)
-        archive.writestr('manifest.json', json.dumps(manifest, indent=2))
     path.parent.mkdir(mode=0o700, parents=True, exist_ok=True)
     temp = path.parent / ('.export-' + uuid.uuid4().hex)
     try:
-        fd = os.open(temp, os.O_WRONLY | os.O_CREAT | os.O_EXCL | os.O_NOFOLLOW, 0o600)
-        with os.fdopen(fd, 'wb') as target:
-            target.write(buffer.getvalue())
+        fd = os.open(temp, os.O_RDWR | os.O_CREAT | os.O_EXCL | os.O_NOFOLLOW, 0o600)
+        with os.fdopen(fd, 'w+b') as target, zipfile.ZipFile(target, 'w', zipfile.ZIP_DEFLATED) as archive:
+            manifest = {'marker': marker, 'turns': [], 'review_window_seconds': 300 if kind == 'review_requested' else None}
+            for turn in turns:
+                stem = turn['recording']
+                start = turn['start_ms']
+                end = turn['user_end_ms']
+                start = max(start, marker['unix_ms'] - 300000)
+                entry = dict(turn)
+                reply_start = turn['user_end_ms']
+                if kind == 'review_requested':
+                    reply_start = max(reply_start, marker['unix_ms'] - 300000)
+                output_sources = turn.get('recordings', [stem])
+                jobs = [('input', stem, start, end, None, '')]
+                jobs += [('output', source, reply_start, turn['end_ms'], turn['turn_id'],
+                          f'-{i}' if len(output_sources) > 1 else '') for i, source in enumerate(output_sources)]
+                output_clips = []
+                for direction, source, first, last, tid, suffix in jobs:
+                    samples, rate, _ = clip(source, direction, first, last, tid, max_seconds=300)
+                    if not len(samples):
+                        continue
+                    data = io.BytesIO()
+                    with wave.open(data, 'wb') as wav:
+                        wav.setnchannels(1); wav.setsampwidth(2); wav.setframerate(rate)
+                        wav.writeframes(samples.astype('<i2').tobytes())
+                    name = f"{len(manifest['turns']):03d}-{direction}{suffix}.wav"
+                    archive.writestr(name, data.getvalue())
+                    if direction == 'input':
+                        entry['input_clip'] = name
+                    else:
+                        output_clips.append(name)
+                entry['output_clips'] = output_clips
+                if len(output_clips) == 1:
+                    entry['output_clip'] = output_clips[0]
+                manifest['turns'].append(entry)
+            archive.writestr('manifest.json', json.dumps(manifest, indent=2))
         os.replace(temp, path)
     finally:
         temp.unlink(missing_ok=True)
@@ -709,12 +711,20 @@ async def archive_change(request, operation, *args):
     if lock is None:
         locks[key] = lock = asyncio.Lock()
     async with lock:
-        worker = asyncio.create_task(asyncio.to_thread(operation, *args))
-        try:
-            return await asyncio.shield(worker)
-        except asyncio.CancelledError:
-            await asyncio.gather(worker, return_exceptions=True)
-            raise
+        if operation is export_saved:
+            # Wait outside all worker threads, keeping the dedicated build queue bounded.
+            async with request.app['export_slot']:
+                return await _archive_worker(request.app['export_executor'], operation, *args)
+        return await _archive_worker(None, operation, *args)
+
+
+async def _archive_worker(executor, operation, *args):
+    worker = asyncio.get_running_loop().run_in_executor(executor, operation, *args)
+    try:
+        return await asyncio.shield(worker)
+    except asyncio.CancelledError:
+        await asyncio.gather(worker, return_exceptions=True)
+        raise
 
 
 async def export_sample(request):
@@ -749,6 +759,7 @@ async def delete_negative(request):
 def create_app():
     app = web.Application(middlewares=[auth])
     app['archive_locks'] = weakref.WeakValueDictionary()
+    app['export_slot'] = asyncio.Semaphore(1)
     app.cleanup_ctx.append(lifecycle)
     app.router.add_get('/api/{collection:negative-samples|to-review}', negatives)
     app.router.add_post('/api/{collection:negative-samples|to-review}/{capture_id}/export', export_sample)

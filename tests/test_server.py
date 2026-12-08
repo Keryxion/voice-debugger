@@ -1,5 +1,6 @@
 import importlib.util
 import asyncio
+from concurrent.futures import ThreadPoolExecutor
 import threading
 import io
 import json
@@ -557,6 +558,77 @@ class AuthTests(unittest.IsolatedAsyncioTestCase):
                     responses = await asyncio.gather(*tasks)
                 self.assertEqual([r.status for r in responses], [200, 200])
                 self.assertFalse(destination.exists())
+
+    async def test_queued_exports_leave_reads_and_deletes_available(self):
+        self.status['logged_in'] = True
+        loop = asyncio.get_running_loop()
+        # One shared worker makes accidental use of the default pool observable.
+        loop.set_default_executor(ThreadPoolExecutor(max_workers=1))
+        started, queued = asyncio.Event(), asyncio.Event()
+        release = threading.Event()
+        calls, tasks = [], []
+        first, second, negative = 'a' * 32, 'b' * 32, 'c' * 32
+        with tempfile.TemporaryDirectory() as folder, patch.object(viewer, 'ROOT', Path(folder)):
+            root = Path(folder)
+            saved = root / 'negative-samples' / negative
+            saved.mkdir(parents=True)
+            (saved / 'microphone.wav').write_bytes(b'synthetic saved audio')
+            def rebuild(collection, capture_id):
+                calls.append(capture_id)
+                if capture_id == first:
+                    loop.call_soon_threadsafe(started.set)
+                    if not release.wait(10):
+                        raise TimeoutError('test did not release export')
+                destination = root / 'to-review' / (capture_id + '.zip')
+                destination.parent.mkdir(exist_ok=True)
+                destination.write_bytes(b'synthetic archive')
+                return destination
+            original_change = viewer.archive_change
+            async def observe(request, operation, *args):
+                if args == ('to-review', second):
+                    queued.set()
+                return await original_change(request, operation, *args)
+            headers = {'X-Requested-With': 'XMLHttpRequest'}
+            with patch.object(viewer, 'export_saved', rebuild), patch.object(viewer, 'archive_change', observe):
+                try:
+                    tasks.append(asyncio.create_task(self.client.post(
+                        f'/api/to-review/{first}/export', headers=headers)))
+                    await asyncio.wait_for(started.wait(), 3)
+                    tasks.append(asyncio.create_task(self.client.post(
+                        f'/api/to-review/{second}/export', headers=headers)))
+                    await asyncio.wait_for(queued.wait(), 3)
+                    response = await asyncio.wait_for(self.client.get('/api/recordings'), 2)
+                    self.assertEqual(response.status, 200)
+                    response = await asyncio.wait_for(self.client.delete(
+                        f'/api/negative-samples/{negative}', headers=headers), 2)
+                    self.assertEqual(response.status, 200)
+                    self.assertFalse(saved.exists())
+                    self.assertEqual(calls, [first])
+                finally:
+                    release.set()
+                    responses = await asyncio.gather(*tasks)
+                self.assertEqual([r.status for r in responses], [200, 200])
+                self.assertEqual(calls, [first, second])
+
+    async def test_failed_rebuild_keeps_previous_zip_and_removes_temp(self):
+        with tempfile.TemporaryDirectory() as folder, patch.object(viewer, 'ROOT', Path(folder)):
+            root = Path(folder)
+            start = fixture(root)
+            cid = 'f' * 32
+            rows = [{'event': 'turn', 'turn_id': cid, 'session_id': 'synthetic',
+                     'recording': STEM, 'start_ms': start, 'user_end_ms': start + 2500,
+                     'end_ms': start + 6000},
+                    {'event': 'review_requested', 'turn_id': cid,
+                     'session_id': 'synthetic', 'unix_ms': start + 6000}]
+            (root / 'turns.jsonl').write_text(''.join(json.dumps(row) + '\n' for row in rows))
+            destination = root / 'to-review' / (cid + '.zip')
+            destination.parent.mkdir()
+            destination.write_bytes(b'previous export')
+            with patch.object(viewer, 'clip', side_effect=OSError('synthetic source read failure')):
+                with self.assertRaises(OSError):
+                    viewer.export_saved('to-review', cid)
+            self.assertEqual(destination.read_bytes(), b'previous export')
+            self.assertEqual(list(destination.parent.iterdir()), [destination])
 
     async def test_report_cannot_export_itself_as_a_negative(self):
         self.status['logged_in'] = True

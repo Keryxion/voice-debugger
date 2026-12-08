@@ -83,6 +83,9 @@ at the review cutoff and include all reconnect source sets. A ZIP contains per-t
 `manifest.json`, published atomically in `to-review/<request_turn_id>.zip`. Source recordings
 expire by age/count; the turn log has size-only retention and no age expiry. Export before
 sources disappear. Exported ZIPs remain browsable after log rotation until **Delete export**.
+Exports build one at a time on a dedicated worker, writing the ZIP directly to a private
+temporary file before atomic publication. Queued exports wait asynchronously; reads and
+unrelated deletions retain their own worker capacity.
 
 Both views support search and bookmarks (`?view=negative-samples`, `?view=to-review`) and use
 the existing WebUI authentication. Requires the revised writer in
