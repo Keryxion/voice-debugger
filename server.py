@@ -6,6 +6,7 @@ import json
 import os
 from pathlib import Path
 import re
+import shutil
 import stat
 import struct
 import threading
@@ -520,9 +521,81 @@ async def index(request):
                         content_type='text/html')
 
 
+
+def negative_path(capture_id, filename=None):
+    if not re.fullmatch(r'[a-f0-9]{32}', capture_id):
+        raise web.HTTPNotFound()
+    root = ROOT / 'negative-samples'
+    path = root / capture_id
+    if root.is_symlink() or path.is_symlink():
+        raise web.HTTPNotFound()
+    if filename is not None:
+        if filename not in ('microphone.wav', 'report.json', 'source.jsonl'):
+            raise web.HTTPNotFound()
+        path = path / filename
+        if path.is_symlink():
+            raise web.HTTPNotFound()
+    return path
+
+
+def list_negatives():
+    samples = []
+    for directory in (ROOT / 'negative-samples').glob('*'):
+        try:
+            if not negative_path(directory.name, 'microphone.wav').is_file():
+                continue
+            report = json.loads(negative_path(directory.name, 'report.json').read_text())
+            events = []
+            for line in negative_path(directory.name, 'source.jsonl').read_text().splitlines():
+                try:
+                    event = json.loads(line)
+                    if isinstance(event, dict):
+                        events.append(event)
+                except ValueError:
+                    continue
+            cid = directory.name
+            capture = next((e for e in events if e.get('event') == 'diagnostic'
+                            and frame_of(e).get('type') == 'capture_started'
+                            and frame_of(e).get('capture_id') == cid), None)
+            captured = stamp(capture) if capture else report['reported_unix_ms']
+            transcript = next((frame_of(e).get('text', '') for e in events
+                               if e.get('event') == 'diagnostic'
+                               and frame_of(e).get('type') == 'stt_completed'
+                               and frame_of(e).get('capture_id') == cid), '')
+            meta = next(e for e in events if e.get('event') == 'recording_started')
+            audio = next((e for e in events if e.get('event') == 'audio'
+                          and e.get('direction') == 'input' and stamp(e) >= captured - 1200), {})
+            samples.append({**report, 'capture_id': cid, 'captured_unix_ms': captured,
+                            'transcript': transcript,
+                            'audio_offset_seconds': audio.get('offset_samples', 0) / meta['rate']})
+        except (OSError, ValueError, KeyError, StopIteration, web.HTTPException):
+            continue  # An incomplete snapshot is not a training sample.
+    return sorted(samples, key=lambda s: s['reported_unix_ms'], reverse=True)
+
+
+async def negatives(request):
+    return web.json_response(await asyncio.to_thread(list_negatives))
+
+
+async def negative_file(request):
+    path = negative_path(request.match_info['capture_id'], request.match_info['filename'])
+    return web.FileResponse(path)
+
+
+async def delete_negative(request):
+    if request.headers.get('X-Requested-With') != 'XMLHttpRequest':
+        raise web.HTTPForbidden()
+    path = negative_path(request.match_info['capture_id'])
+    await asyncio.to_thread(shutil.rmtree, path)
+    return web.json_response({'deleted': True})
+
+
 def create_app():
     app = web.Application(middlewares=[auth])
     app.cleanup_ctx.append(lifecycle)
+    app.router.add_get('/api/negative-samples', negatives)
+    app.router.add_get('/api/negative-samples/{capture_id}/{filename}', negative_file)
+    app.router.add_delete('/api/negative-samples/{capture_id}', delete_negative)
     app.router.add_get('/api/recordings', sessions)
     app.router.add_post('/api/recordings/delete', delete_many)
     app.router.add_get('/api/recordings/{stem}', detail)

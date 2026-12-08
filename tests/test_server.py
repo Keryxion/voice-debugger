@@ -379,9 +379,38 @@ class AuthTests(unittest.IsolatedAsyncioTestCase):
         await self.client.close();await self.webui.close();self.p.stop()
 
     async def test_every_data_route_requires_webui_session(self):
-        for path in ['/api/recordings',f'/api/recordings/{STEM}',f'/api/recordings/{STEM}/events',f'/api/recordings/{STEM}/audio?start=0&end=1000']:
+        for path in ['/api/negative-samples','/api/negative-samples/'+'b'*32+'/microphone.wav','/api/recordings',f'/api/recordings/{STEM}',f'/api/recordings/{STEM}/events',f'/api/recordings/{STEM}/audio?start=0&end=1000']:
             response=await self.client.get(path)
             self.assertEqual(response.status,401)
+
+    async def test_negative_collection_playback_download_and_delete(self):
+        self.status['logged_in'] = True
+        with tempfile.TemporaryDirectory() as folder, patch.object(viewer, 'ROOT', Path(folder)):
+            root = Path(folder)
+            start = fixture(root)
+            cid = 'b' * 32
+            sample = root / 'negative-samples' / cid
+            sample.mkdir(parents=True)
+            (sample / 'source.jsonl').write_bytes((root / (STEM + '.jsonl')).read_bytes())
+            (sample / 'microphone.wav').write_bytes((root / (STEM + '.wav')).read_bytes())
+            (sample / 'report.json').write_text(json.dumps({'capture_id': cid, 'reported_unix_ms': start,
+                                                          'reason': 'television', 'device_name': 'Den'}))
+            response = await self.client.get('/api/negative-samples')
+            rows = await response.json()
+            self.assertEqual(rows[0]['reason'], 'television')
+            self.assertEqual(rows[0]['capture_id'], cid)
+            response = await self.client.get(f'/api/negative-samples/{cid}/microphone.wav')
+            self.assertEqual(response.status, 200)
+            self.assertTrue((await response.read()).startswith(b'RIFF'))
+            response = await self.client.get(f'/api/negative-samples/{cid}/other.json')
+            self.assertEqual(response.status, 404)
+            response = await self.client.delete(f'/api/negative-samples/{cid}')
+            self.assertEqual(response.status, 403)
+            response = await self.client.delete(f'/api/negative-samples/{cid}',
+                                                headers={'X-Requested-With': 'XMLHttpRequest'})
+            self.assertEqual(response.status, 200)
+            self.assertFalse(sample.exists())
+            self.assertTrue((root / (STEM + '.wav')).exists())
 
     async def test_cookie_validation_and_fail_closed(self):
         self.status['logged_in']=True

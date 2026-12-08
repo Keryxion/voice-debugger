@@ -14,10 +14,11 @@ let refreshing=false,groupDeleting=false;
 function recordingURL(id, replace=false){
  const url=new URL(location.href);
  url.pathname=new URL(id?`recordings/${id}`:'./',document.baseURI).pathname;
- url.searchParams.delete('recording');
+ url.searchParams.delete('recording');url.searchParams.delete('view');
  if(url.href!==location.href)history[replace?'replaceState':'pushState'](null,'',url);
 }
 async function openRecordingURL(){
+ if(new URL(location.href).searchParams.get('view')==='negative-samples'){await showNegatives();return;}
  const path=location.pathname.slice(new URL(document.baseURI).pathname.length);
  const id=path.startsWith('recordings/')?path.slice('recordings/'.length):new URL(location.href).searchParams.get('recording');
  if(!id){clearSelection(false);renderList();return;}
@@ -129,6 +130,7 @@ function renderList(){
  else for(const el of list.querySelectorAll(':scope > .helper'))el.remove();
 }
 async function select(id, updateURL=true){
+ $('#negative-library').hidden=true;
  if(!/^input-[a-f0-9]{32}$/.test(id)){clearSelection(false);notice('Invalid recording link.');return;}
  const gen=++generation;resizeObservers.forEach(o=>o.disconnect());resizeObservers=[];observer.disconnect();document.querySelectorAll('audio').forEach(a=>a.pause());notice('Loading interaction…');
  try{
@@ -298,3 +300,38 @@ $('#window-form').onsubmit=e=>{e.preventDefault();if(!current)return;const start
 $('#load-events').onclick=async()=>{if(!current)return;try{$('#events').textContent=(await api(`api/recordings/${current.id}/events`)).map(e=>JSON.stringify(e)).join('\n');}catch(e){notice(e.message);}};
 window.addEventListener('popstate',openRecordingURL);
 refresh().then(openRecordingURL);
+
+let negativeSamples=[];
+async function showNegatives(){
+ clearSelection();const url=new URL(location.href);url.searchParams.set('view','negative-samples');history.replaceState(null,'',url);$('#empty').hidden=true;$('#negative-library').hidden=false;
+ $('#title').textContent='Negative training samples';
+ try{negativeSamples=await api('api/negative-samples');renderNegatives();notice('');}
+ catch(e){notice(e.message);}
+}
+function renderNegatives(){
+ const list=$('#negative-items');list.replaceChildren();
+ const query=$('#negative-filter').value.toLowerCase();
+ const visible=negativeSamples.filter(s=>`${s.device_name||''} ${s.wake_word||''} ${s.reason||''} ${s.capture_id}`.toLowerCase().includes(query));
+ list.append(node('p','helper',`${visible.length} of ${negativeSamples.length} saved samples`));
+ for(const s of visible){
+  const card=node('article','negative-sample');
+  card.append(node('h3','',`${s.device_name||'Unnamed device'} · ${s.wake_word||'Wake word'}`));
+  card.append(node('p','',`Captured ${date(s.captured_unix_ms||s.reported_unix_ms)} · Reported ${date(s.reported_unix_ms)}`));
+  card.append(node('p','',s.reason||'No reason provided'));
+  if(s.transcript)card.append(node('blockquote','',s.transcript));
+  const player=node('audio');player.controls=true;player.preload='none';
+  player.src=`api/negative-samples/${s.capture_id}/microphone.wav`;
+  player.onloadedmetadata=()=>{player.currentTime=s.audio_offset_seconds||0;};
+  player.onplay=()=>document.querySelectorAll('audio').forEach(a=>{if(a!==player)a.pause();});
+  card.append(player,node('p','helper','Playback starts near the reported capture. Download includes the source microphone recording and pre-roll.'));
+  for(const [file,label] of [['microphone.wav','Download WAV'],['report.json','Download report'],['source.jsonl','Download timeline']]){
+   const link=node('a','sample-download',label);link.href=`api/negative-samples/${s.capture_id}/${file}`;link.download=`${s.capture_id}-${file}`;card.append(link);
+  }
+  const remove=node('button','danger','Delete sample');
+  remove.onclick=async()=>{try{await api(`api/negative-samples/${s.capture_id}`,{method:'DELETE',headers:{'X-Requested-With':'XMLHttpRequest'}});await showNegatives();}catch(e){notice(e.message);}};
+  card.append(remove);list.append(card);
+ }
+}
+$('#show-negatives').onclick=showNegatives;
+$('#refresh-negatives').onclick=showNegatives;
+$('#negative-filter').oninput=renderNegatives;
