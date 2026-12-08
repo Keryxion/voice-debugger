@@ -13,6 +13,7 @@ import stat
 import struct
 import threading
 import wave
+import weakref
 
 from aiohttp import ClientSession, ClientTimeout, web
 import numpy as np
@@ -701,8 +702,13 @@ async def negatives(request):
 
 
 async def archive_change(request, operation, *args):
-    # Wait asynchronously: DELETE must finish after any export already rebuilding that ZIP.
-    async with request.app['archive_lock']:
+    # Order rebuilds/deletes of this artifact while unrelated saved captures stay independent.
+    key = (request.match_info['collection'], request.match_info['capture_id'])
+    locks = request.app['archive_locks']
+    lock = locks.get(key)
+    if lock is None:
+        locks[key] = lock = asyncio.Lock()
+    async with lock:
         worker = asyncio.create_task(asyncio.to_thread(operation, *args))
         try:
             return await asyncio.shield(worker)
@@ -742,7 +748,7 @@ async def delete_negative(request):
 
 def create_app():
     app = web.Application(middlewares=[auth])
-    app['archive_lock'] = asyncio.Lock()
+    app['archive_locks'] = weakref.WeakValueDictionary()
     app.cleanup_ctx.append(lifecycle)
     app.router.add_get('/api/{collection:negative-samples|to-review}', negatives)
     app.router.add_post('/api/{collection:negative-samples|to-review}/{capture_id}/export', export_sample)

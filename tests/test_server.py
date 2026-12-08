@@ -537,6 +537,21 @@ class AuthTests(unittest.IsolatedAsyncioTestCase):
                     tasks.append(asyncio.create_task(self.client.delete(f'/api/to-review/{cid}', headers=headers)))
                     await asyncio.wait_for(deleting.wait(), 3)
                     self.assertFalse(tasks[1].done())
+                    # Neither another review ZIP nor a negative sample shares this build's lock.
+                    for collection in ('to-review', 'negative-samples'):
+                        other = 'e' * 32
+                        if collection == 'to-review':
+                            artifact = destination.parent / (other + '.zip')
+                            artifact.write_bytes(b'unrelated review')
+                        else:
+                            artifact = Path(folder) / collection / other
+                            artifact.mkdir(parents=True)
+                            (artifact / 'microphone.wav').write_bytes(b'unrelated negative')
+                        response = await asyncio.wait_for(self.client.delete(
+                            f'/api/{collection}/{other}', headers=headers), 2)
+                        self.assertEqual(response.status, 200)
+                        self.assertFalse(artifact.exists())
+                        self.assertFalse(tasks[1].done())
                 finally:
                     release.set()
                     responses = await asyncio.gather(*tasks)

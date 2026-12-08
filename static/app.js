@@ -1,7 +1,7 @@
 const $ = selector => document.querySelector(selector);
 const webuiPath = document.body.dataset.webuiPath;
 let recordings = [], current = null, generation = 0;
-let libraryFolder='negative-samples';
+let libraryFolder='negative-samples', navigation=0;
 const date = ms => new Date(ms).toLocaleString(undefined, {month:'short',day:'numeric',hour:'2-digit',minute:'2-digit',second:'2-digit'});
 let resizeObservers=[];
 const seconds = n => `${Math.max(0,n).toFixed(1)}s`;
@@ -20,14 +20,15 @@ function recordingURL(id, replace=false){
 }
 async function openRecordingURL(){
  const view=new URL(location.href).searchParams.get('view');
- if(['negative-samples','to-review'].includes(view)){libraryFolder=view;await showNegatives();return;}
+ if(['negative-samples','to-review'].includes(view)){await showLibrary(view);return;}
  const path=location.pathname.slice(new URL(document.baseURI).pathname.length);
  const id=path.startsWith('recordings/')?path.slice('recordings/'.length):new URL(location.href).searchParams.get('recording');
  if(!id){clearSelection(false);renderList();return;}
  await select(id,false);
  if(current?.id===id)recordingURL(id,true);
 }
-function clearSelection(updateURL=true){
+function clearSelection(updateURL=true, navigate=true){
+ if(navigate)++navigation;
  if(updateURL)recordingURL(null,true);
  ++generation;current=null;resizeObservers.forEach(o=>o.disconnect());resizeObservers=[];observer.disconnect();
  document.querySelectorAll('audio').forEach(a=>{a.pause();a.removeAttribute('src');a.load();});
@@ -132,6 +133,7 @@ function renderList(){
  else for(const el of list.querySelectorAll(':scope > .helper'))el.remove();
 }
 async function select(id, updateURL=true){
+ ++navigation;
  $('#negative-library').hidden=true;
  if(!/^input-[a-f0-9]{32}$/.test(id)){clearSelection(false);notice('Invalid recording link.');return;}
  const gen=++generation;resizeObservers.forEach(o=>o.disconnect());resizeObservers=[];observer.disconnect();document.querySelectorAll('audio').forEach(a=>a.pause());notice('Loading interaction…');
@@ -305,12 +307,12 @@ refresh().then(openRecordingURL);
 
 let negativeSamples=[];
 async function libraryAction(folder,url,method){
- const requestGeneration=generation;
+ const requestNavigation=navigation;
  await api(url,{method,headers:{'X-Requested-With':'XMLHttpRequest'}});
- if(requestGeneration===generation&&folder===libraryFolder&&!$('#negative-library').hidden)await showNegatives();
+ if(requestNavigation===navigation&&folder===libraryFolder&&!$('#negative-library').hidden)await showNegatives();
 }
 async function showNegatives(){
- clearSelection();
+ clearSelection(true,false);
  const folder=libraryFolder,requestGeneration=generation;
  negativeSamples=[];$('#negative-items').replaceChildren();
  const url=new URL(location.href);url.searchParams.set('view',folder);history.replaceState(null,'',url);$('#empty').hidden=true;$('#negative-library').hidden=false;
@@ -323,6 +325,9 @@ async function showNegatives(){
  }catch(e){if(requestGeneration===generation&&folder===libraryFolder)notice(e.message);}
 }
 
+async function showLibrary(folder){
+ ++navigation;libraryFolder=folder;await showNegatives();
+}
 function renderNegatives(){
  const list=$('#negative-items');list.replaceChildren();
  const query=$('#negative-filter').value.toLowerCase();
@@ -373,7 +378,7 @@ function renderNegatives(){
   card.append(remove);list.append(card);
  }
 }
-$('#show-negatives').onclick=()=>{libraryFolder='negative-samples';showNegatives();};
-$('#show-review').onclick=()=>{libraryFolder='to-review';showNegatives();};
+$('#show-negatives').onclick=()=>showLibrary('negative-samples');
+$('#show-review').onclick=()=>showLibrary('to-review');
 $('#refresh-negatives').onclick=showNegatives;
 $('#negative-filter').oninput=renderNegatives;

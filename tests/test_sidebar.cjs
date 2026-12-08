@@ -59,9 +59,9 @@ test('sidebar outcome flags a wake that ended without a capture',()=>{
 function libraryHarness(){
  const elements=new Map(),pending=[];
  const context={URL,location:{href:'https://example.test/voice-debugger/'},history:{replaceState(){}},
-  libraryFolder:'negative-samples',generation:0,negativeSamples:[],renders:[],messages:[]};
+  libraryFolder:'negative-samples',generation:0,navigation:0,negativeSamples:[],renders:[],messages:[]};
  context.$=selector=>{if(!elements.has(selector))elements.set(selector,{hidden:false,textContent:'',clears:0,replaceChildren(){this.clears++;}});return elements.get(selector);};
- context.clearSelection=()=>{context.generation++;};
+ context.clearSelection=(updateURL=true,navigate=true)=>{context.generation++;if(navigate)context.navigation++;};
  context.api=url=>new Promise(resolve=>pending.push({url,resolve}));
  context.renderNegatives=()=>context.renders.push(context.negativeSamples);
  context.notice=text=>context.messages.push(text);
@@ -96,7 +96,7 @@ for(const method of ['DELETE','POST']){
   let refreshes=0;context.showNegatives=async()=>{refreshes++;};
   vm.runInContext(source.slice(source.indexOf('async function libraryAction('),source.indexOf('async function showNegatives(')),context);
   const action=context.libraryAction('negative-samples','api/test',method);
-  context.generation++;
+  context.navigation++;
   context.$('#negative-library').hidden=true;
   pending[0].resolve({});await action;
   assert.equal(refreshes,0);
@@ -110,3 +110,34 @@ for(const method of ['DELETE','POST']){
   assert.equal(refreshes,1);
  });
 }
+
+
+test('both concurrent export completions refresh the same collection',async()=>{
+ const {context,pending}=libraryHarness();
+ context.libraryFolder='to-review';
+ vm.runInContext(source.slice(source.indexOf('async function libraryAction('),source.indexOf('async function showNegatives(')),context);
+ const first=context.libraryAction('to-review','api/to-review/a/export','POST');
+ const second=context.libraryAction('to-review','api/to-review/b/export','POST');
+ pending[0].resolve({});
+ await new Promise(setImmediate);
+ assert.equal(pending[2].url,'api/to-review');
+ pending[2].resolve([{id:'a',exported:true},{id:'b',exported:false}]);await first;
+ pending[1].resolve({});
+ await new Promise(setImmediate);
+ assert.equal(pending[3].url,'api/to-review');
+ pending[3].resolve([{id:'a',exported:true},{id:'b',exported:true}]);await second;
+ assert.equal(context.renders.length,2);
+ assert.equal(context.negativeSamples[1].exported,true);
+});
+
+test('leaving and returning to the same collection invalidates an older action',async()=>{
+ const {context,pending}=libraryHarness();
+ vm.runInContext(source.slice(source.indexOf('async function libraryAction('),source.indexOf('async function showNegatives(')),context);
+ const action=context.libraryAction('negative-samples','api/test','DELETE');
+ const away=context.showLibrary('to-review');
+ pending[1].resolve([]);await away;
+ const back=context.showLibrary('negative-samples');
+ pending[2].resolve([]);await back;
+ pending[0].resolve({});await action;
+ assert.equal(pending.length,3);
+});
