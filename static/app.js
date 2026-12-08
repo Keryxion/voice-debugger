@@ -305,36 +305,59 @@ refresh().then(openRecordingURL);
 
 let negativeSamples=[];
 async function showNegatives(){
- clearSelection();const url=new URL(location.href);url.searchParams.set('view',libraryFolder);history.replaceState(null,'',url);$('#empty').hidden=true;$('#negative-library').hidden=false;
- $('#title').textContent=libraryFolder==='to-review'?'To review':'Negative training samples';
- $('#library-heading').textContent=libraryFolder==='to-review'?'Conversations flagged for review':'Reported false wakes';
- try{negativeSamples=await api(`api/${libraryFolder}`);renderNegatives();notice('');}
- catch(e){notice(e.message);}
+ clearSelection();
+ const folder=libraryFolder,requestGeneration=generation;
+ negativeSamples=[];$('#negative-items').replaceChildren();
+ const url=new URL(location.href);url.searchParams.set('view',folder);history.replaceState(null,'',url);$('#empty').hidden=true;$('#negative-library').hidden=false;
+ $('#title').textContent=folder==='to-review'?'To review':'Negative training samples';
+ $('#library-heading').textContent=folder==='to-review'?'Conversations flagged for review':'Reported false wakes';
+ try{
+  const rows=await api(`api/${folder}`);
+  if(requestGeneration!==generation||folder!==libraryFolder||$('#negative-library').hidden)return;
+  negativeSamples=rows;renderNegatives();notice('');
+ }catch(e){if(requestGeneration===generation&&folder===libraryFolder)notice(e.message);}
 }
+
 function renderNegatives(){
  const list=$('#negative-items');list.replaceChildren();
  const query=$('#negative-filter').value.toLowerCase();
  const visible=negativeSamples.filter(s=>`${s.device_name||''} ${s.wake_word||''} ${s.reason||''} ${s.id}`.toLowerCase().includes(query));
- list.append(node('p','helper',`${visible.length} of ${negativeSamples.length} saved samples`));
+ list.append(node('p','helper',`${visible.length} of ${negativeSamples.length} reports`));
  for(const s of visible){
   const card=node('article','negative-sample');
   card.append(node('h3','',`${s.device_name||'Unnamed device'}${s.wake_word?' · '+s.wake_word:''}`));
   card.append(node('p','',`Captured ${date(s.captured_unix_ms||s.reported_unix_ms)} · Reported ${date(s.reported_unix_ms)}`));
   card.append(node('p','',s.reason||'No reason provided'));
   if(s.transcript)card.append(node('blockquote','',s.transcript));
+  if(libraryFolder==='negative-samples'&&s.preserved){
+   const folder='negative-samples';
+   for(const filename of ['microphone.wav',...(s.files||[])]){
+    const label=filename==='microphone.wav'?'Wake microphone':'Assistant reply';
+    const player=node('audio');player.controls=true;player.preload='none';player.src=`api/${folder}/${s.id}/${filename}`;
+    card.append(node('p','',label),player);
+    const link=node('a','sample-download','Download WAV');link.href=player.src;link.download=`${s.id}-${filename}`;card.append(link);
+   }
+   const metadata=node('a','sample-download','Download report');metadata.href=`api/${folder}/${s.id}/report.json`;metadata.download=`${s.id}.json`;card.append(metadata);
+   const remove=node('button','danger','Delete negative sample');
+   remove.onclick=async()=>{try{await api(`api/${folder}/${s.id}`,{method:'DELETE',headers:{'X-Requested-With':'XMLHttpRequest'}});if(libraryFolder===folder)await showNegatives();}catch(e){notice(e.message);}};
+   card.append(remove);list.append(card);continue;
+  }
+
   card.append(node('p','helper',`${s.turn_count} eligible turns · ${s.available?'Source recording available':'Source unavailable or report turn excluded'}`));
   for(const t of s.available?(s.turns||[]):[]){
    const details=node('details');details.append(node('summary','',`${date(t.start_ms)} · ${t.transcript||'No transcript'}`));
-   for(const [direction,label,start,end] of [['input','Microphone',t.start_ms,t.user_end_ms],['output','Reply',t.user_end_ms,t.end_ms]]){
+   const sources=t.recordings||[t.recording];
+   for(const [direction,label,start,end,stem] of [['input','Microphone',t.start_ms,t.user_end_ms,t.recording],...sources.map((stem,i)=>['output',sources.length>1?`Reply part ${i+1}`:'Reply',t.user_end_ms,t.end_ms,stem])]){
     const player=node('audio');player.controls=true;player.preload='none';
     const params=new URLSearchParams({direction,start,end});if(direction==='output')params.set('turn_id',t.turn_id);
-    player.src=`api/recordings/${t.recording}/audio?${params}`;
+    player.src=`api/recordings/${stem}/audio?${params}`;
     player.onplay=()=>document.querySelectorAll('audio').forEach(a=>{if(a!==player)a.pause();});
     details.append(node('p','',label),player);
    }
    card.append(details);
   }
   const folder=libraryFolder;
+  if(folder==='negative-samples'){card.append(node('p','helper','No saved negative capture: the target was unavailable or was the reporting turn.'));list.append(card);continue;}
   const exportButton=node('button','',s.exported?'Export again':'Export audio');exportButton.disabled=!s.available;
   exportButton.onclick=async()=>{exportButton.disabled=true;try{await api(`api/${folder}/${s.id}/export`,{method:'POST',headers:{'X-Requested-With':'XMLHttpRequest'}});await showNegatives();}catch(e){notice(e.message);exportButton.disabled=false;}};
   card.append(exportButton);

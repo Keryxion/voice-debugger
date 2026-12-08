@@ -67,27 +67,27 @@ without a confirmation dialog. Deletion requires the same WebUI login as viewing
 
 ## False-wake reports and review requests
 
-The sidebar's **Negative training samples** and **To review** views browse markers in the
-server's bounded `turns.jsonl` log. Search by device, wake word, reason or capture ID; inspect
-eligible turns and microphone/reply audio before exporting. Bookmark the views with
-`?view=negative-samples` or `?view=to-review`.
+The sidebar's **Negative training samples** view lists automatically preserved wake captures,
+with microphone/reply playback, reason, time and downloads for WAVs and report metadata.
+“That was a false wake” saves the targeted capture immediately in
+`negative-samples/<capture_id>/`, alongside the marker in the server's bounded turn log.
+The report turn's microphone and reply are excluded; a self-reporting wake cannot become a
+negative sample. Saved captures survive normal source retention until explicitly deleted.
+There is no separate negative export step. **Delete negative sample** removes that saved folder.
 
-Requires the marker/turn-log writer in
+**To review** browses review markers. “Please review this” asks “What should I look at?” unless
+a reason was given inline; an unanswered question records an empty reason. Review requests do
+not request standby or move files. **Export audio** later selects about the preceding five
+minutes from the same conversation, including the request turn when present. Reply clips start
+at the review cutoff and include all reconnect source sets. A ZIP contains per-turn WAVs and
+`manifest.json`, published atomically in `to-review/<request_turn_id>.zip`. Source recordings
+expire by age/count; the turn log has size-only retention and no age expiry. Export before
+sources disappear. Exported ZIPs remain browsable after log rotation until **Delete export**.
+
+Both views support search and bookmarks (`?view=negative-samples`, `?view=to-review`) and use
+the existing WebUI authentication. Requires the revised writer in
 [hermes-converse PR #284](https://github.com/Keryxion/hermes-converse/pull/284).
-“That was a false wake” marks the latest eligible wake, once only. “Please review this”
-asks “What should I look at?” unless a reason was supplied inline, and stores the answer or
-an empty reason after no answer. Review requests do not end listening or request standby.
-
-**Export audio** groups the source audio at export time. Negative exports include the marked
-wake's pre-roll and microphone capture, plus its assistant reply, and always exclude the report
-turn. If the reporting turn is itself the wake's only turn, there is no eligible negative audio.
-Review exports include about the preceding five minutes of turns from the same conversation; the
-request turn may be included. A ZIP contains per-turn microphone/reply WAVs and `manifest.json`.
-It is written atomically into `negative-samples/<capture_id>.zip` or `to-review/<request_turn_id>.zip`.
-No folder is created just because a report was made. Source recordings and the bounded log still
-expire; export before they do. Exported ZIPs remain browsable and downloadable until explicitly
-deleted, even after the source log rotates. **Delete export** deletes only that ZIP.
-Deleted working recordings are never imported or used as training samples.
+Deleted working recordings are never imported or used as negative training samples.
 
 ## Authentication
 

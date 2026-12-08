@@ -7,6 +7,7 @@ import os
 from pathlib import Path
 import re
 import zipfile
+import shutil
 import uuid
 import stat
 import struct
@@ -565,14 +566,47 @@ def selected_turns(marker, rows):
             and r.get('end_ms', 0) >= cutoff and r.get('start_ms', 0) <= marker['unix_ms']]
 
 
+def preserved_path(capture_id, filename=None):
+    export_path('negative-samples', capture_id)  # Validate the existing collection and identifier.
+    directory = ROOT / 'negative-samples' / capture_id
+    if directory.is_symlink():
+        raise web.HTTPNotFound()
+    if filename is None:
+        return directory
+    if filename not in ('microphone.wav', 'report.json') and not re.fullmatch(r'reply-[0-9]+\.wav', filename):
+        raise web.HTTPNotFound()
+    path = directory / filename
+    if path.is_symlink():
+        raise web.HTTPNotFound()
+    return path
+
+
+async def preserved_file(request):
+    return web.FileResponse(preserved_path(request.match_info['capture_id'], request.match_info['filename']))
+
+
 def list_saved(collection):
     rows = turn_log()
     kind = 'false_wake' if collection == 'negative-samples' else 'review_requested'
     markers = {(r.get('capture_id') if kind == 'false_wake' else r.get('turn_id') or r.get('capture_id')): r
                for r in rows if r.get('event') == kind}
     markers.pop(None, None)
-    saved_turns = {}
-    for archive_path in (ROOT / collection).glob('*.zip'):
+    saved_turns, preserved = {}, {}
+    if collection == 'negative-samples':
+        for directory in (ROOT / collection).glob('*'):
+            try:
+                report = json.loads(preserved_path(directory.name, 'report.json').read_text())
+                if not preserved_path(directory.name, 'microphone.wav').is_file():
+                    continue
+                report['replies'] = [name for name in report.get('replies', [])
+                                     if preserved_path(directory.name, name).is_file()]
+                preserved[directory.name] = report
+                markers.setdefault(directory.name, report['marker'])
+                if report.get('turn'):
+                    saved_turns[directory.name] = [report['turn']]
+            except (OSError, ValueError, KeyError, web.HTTPException):
+                continue
+    for archive_path in ((ROOT / collection).glob('*.zip') if collection == 'to-review' else []):
         cid = archive_path.stem
         try:
             path = export_path(collection, cid)
@@ -586,19 +620,23 @@ def list_saved(collection):
     for cid, marker in markers.items():
         turns = selected_turns(marker, rows) or saved_turns.get(cid, [])
         try:
-            available = bool(turns) and all(recording_path(t['recording'], '.jsonl').is_file()
-                                             and (kind == 'review_requested' or recording_path(t['recording'], '.wav').is_file()) for t in turns)
+            available = bool(turns) and all(
+                all(recording_path(stem, '.jsonl').is_file() for stem in t.get('recordings', [t['recording']]))
+                and (kind == 'review_requested' or recording_path(t['recording'], '.wav').is_file()) for t in turns)
             path = export_path(collection, cid)
         except (KeyError, web.HTTPException):
             continue
         result.append({**marker, 'id': cid, 'reported_unix_ms': marker['unix_ms'],
-                       'captured_unix_ms': min((t['start_ms'] for t in turns), default=marker['unix_ms']),
+                       'captured_unix_ms': preserved.get(cid, {}).get('captured_unix_ms', min((t['start_ms'] for t in turns), default=marker['unix_ms'])),
                        'transcript': ' / '.join(t.get('transcript', '') for t in turns),
-                       'turn_count': len(turns), 'turns': turns, 'available': available, 'exported': path.is_file()})
+                       'turn_count': len(turns), 'turns': turns, 'available': available, 'exported': path.is_file(),
+                       'preserved': cid in preserved, 'files': preserved.get(cid, {}).get('replies', [])})
     return sorted(result, key=lambda s: s['reported_unix_ms'], reverse=True)
 
 
 def export_saved(collection, capture_id):
+    if collection != 'to-review':
+        raise web.HTTPBadRequest(text='Negative captures are preserved automatically when reported.')
     path = export_path(collection, capture_id)
     rows = turn_log()
     kind = 'false_wake' if collection == 'negative-samples' else 'review_requested'
@@ -617,29 +655,33 @@ def export_saved(collection, capture_id):
             events = timeline(stem)
             start = turn['start_ms']
             end = turn['user_end_ms']
-            if kind == 'false_wake':
-                claim = next((e for e in events if e.get('event') == 'client'
-                              and frame_of(e).get('type') == 'wake'
-                              and frame_of(e).get('claim_id') == marker.get('claim_id')), None)
-                if claim:
-                    start = stamp(claim) - 1200
-            else:
-                start = max(start, marker['unix_ms'] - 300000)
+            start = max(start, marker['unix_ms'] - 300000)
             entry = dict(turn)
-            for direction, first, last, tid in [('input', start, end, None),
-                                                ('output', turn['user_end_ms'], turn['end_ms'], turn['turn_id'])]:
-                samples, rate, _ = clip(stem, direction, first, last, tid, max_seconds=300)
+            reply_start = turn['user_end_ms']
+            if kind == 'review_requested':
+                reply_start = max(reply_start, marker['unix_ms'] - 300000)
+            output_sources = turn.get('recordings', [stem])
+            jobs = [('input', stem, start, end, None, '')]
+            jobs += [('output', source, reply_start, turn['end_ms'], turn['turn_id'],
+                      f'-{i}' if len(output_sources) > 1 else '') for i, source in enumerate(output_sources)]
+            output_clips = []
+            for direction, source, first, last, tid, suffix in jobs:
+                samples, rate, _ = clip(source, direction, first, last, tid, max_seconds=300)
                 if not len(samples):
                     continue
                 data = io.BytesIO()
                 with wave.open(data, 'wb') as wav:
                     wav.setnchannels(1); wav.setsampwidth(2); wav.setframerate(rate)
                     wav.writeframes(samples.astype('<i2').tobytes())
-                name = f"{len(manifest['turns']):03d}-{direction}.wav"
+                name = f"{len(manifest['turns']):03d}-{direction}{suffix}.wav"
                 archive.writestr(name, data.getvalue())
-                entry[direction + '_clip'] = name
-            if kind == 'false_wake' and 'input_clip' not in entry:
-                raise web.HTTPConflict(text='Source microphone audio has expired or been removed.')
+                if direction == 'input':
+                    entry['input_clip'] = name
+                else:
+                    output_clips.append(name)
+            entry['output_clips'] = output_clips
+            if len(output_clips) == 1:
+                entry['output_clip'] = output_clips[0]
             manifest['turns'].append(entry)
         archive.writestr('manifest.json', json.dumps(manifest, indent=2))
     path.parent.mkdir(mode=0o700, parents=True, exist_ok=True)
@@ -673,6 +715,12 @@ async def negative_file(request):
 async def delete_negative(request):
     if request.headers.get('X-Requested-With') != 'XMLHttpRequest':
         raise web.HTTPForbidden()
+    if request.match_info['collection'] == 'negative-samples':
+        try:
+            await asyncio.to_thread(shutil.rmtree, preserved_path(request.match_info['capture_id']))
+        except FileNotFoundError:
+            pass
+        return web.json_response({'deleted': True})
     path = export_path(request.match_info['collection'], request.match_info['capture_id'])
     await asyncio.to_thread(path.unlink, missing_ok=True)
     return web.json_response({'deleted': True})
@@ -685,6 +733,7 @@ def create_app():
     app.router.add_post('/api/{collection:negative-samples|to-review}/{capture_id}/export', export_sample)
     app.router.add_get('/api/{collection:negative-samples|to-review}/{capture_id}/download', negative_file)
     app.router.add_delete('/api/{collection:negative-samples|to-review}/{capture_id}', delete_negative)
+    app.router.add_get('/api/negative-samples/{capture_id}/{filename}', preserved_file)
     app.router.add_get('/api/recordings', sessions)
     app.router.add_post('/api/recordings/delete', delete_many)
     app.router.add_get('/api/recordings/{stem}', detail)

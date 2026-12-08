@@ -54,3 +54,38 @@ test('sidebar outcome flags a wake that ended without a capture',()=>{
  assert.equal(outcome({...base,missed_request:false,end_reason:'wake_denied'}),'No capture · wake_denied');
  assert.equal(outcome(undefined),'');
 });
+
+
+function libraryHarness(){
+ const elements=new Map(),pending=[];
+ const context={URL,location:{href:'https://example.test/voice-debugger/'},history:{replaceState(){}},
+  libraryFolder:'negative-samples',generation:0,negativeSamples:[],renders:[],messages:[]};
+ context.$=selector=>{if(!elements.has(selector))elements.set(selector,{hidden:false,textContent:'',clears:0,replaceChildren(){this.clears++;}});return elements.get(selector);};
+ context.clearSelection=()=>{context.generation++;};
+ context.api=url=>new Promise(resolve=>pending.push({url,resolve}));
+ context.renderNegatives=()=>context.renders.push(context.negativeSamples);
+ context.notice=text=>context.messages.push(text);
+ vm.createContext(context);
+ vm.runInContext(source.slice(source.indexOf('async function showNegatives(){'),source.indexOf('function renderNegatives(){')),context);
+ return {context,pending,elements};
+}
+
+test('a late collection response cannot replace the current view',async()=>{
+ const {context,pending,elements}=libraryHarness();
+ const first=context.showNegatives();
+ context.libraryFolder='to-review';
+ const second=context.showNegatives();
+ assert.equal(elements.get('#negative-items').clears,2); // old cards disappear before either request finishes
+ pending[1].resolve([{id:'review'}]);await second;
+ pending[0].resolve([{id:'negative'}]);await first;
+ assert.equal(context.negativeSamples[0].id,'review');
+ assert.equal(context.renders.length,1);
+});
+
+test('leaving a collection invalidates its pending response',async()=>{
+ const {context,pending}=libraryHarness();
+ const load=context.showNegatives();
+ context.generation++;
+ pending[0].resolve([{id:'old'}]);await load;
+ assert.equal(context.renders.length,0);
+});
