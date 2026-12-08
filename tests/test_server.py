@@ -379,60 +379,97 @@ class AuthTests(unittest.IsolatedAsyncioTestCase):
         await self.client.close();await self.webui.close();self.p.stop()
 
     async def test_every_data_route_requires_webui_session(self):
-        for path in ['/api/negative-samples','/api/negative-samples/'+'b'*32+'/microphone.wav','/api/recordings',f'/api/recordings/{STEM}',f'/api/recordings/{STEM}/events',f'/api/recordings/{STEM}/audio?start=0&end=1000']:
+        for path in ['/api/negative-samples','/api/negative-samples/'+'b'*32+'/download','/api/recordings',f'/api/recordings/{STEM}',f'/api/recordings/{STEM}/events',f'/api/recordings/{STEM}/audio?start=0&end=1000']:
             response=await self.client.get(path)
             self.assertEqual(response.status,401)
 
-    async def test_negative_collection_playback_download_and_delete(self):
+    async def test_marker_export_excludes_report_turn_and_preserves_audio(self):
         self.status['logged_in'] = True
         with tempfile.TemporaryDirectory() as folder, patch.object(viewer, 'ROOT', Path(folder)):
             root = Path(folder)
             start = fixture(root)
+            timeline_path = root / (STEM + '.jsonl')
+            events = [json.loads(line) for line in timeline_path.read_text().splitlines()]
+            for event in events:
+                if event.get('event') == 'audio' and event.get('direction') == 'output':
+                    event['turn_id'] = 'test-turn'
+            timeline_path.write_text(''.join(json.dumps(e) + '\n' for e in events))
             cid = 'b' * 32
-            sample = root / 'negative-samples' / cid
-            sample.mkdir(parents=True)
-            (sample / 'source.jsonl').write_bytes((root / (STEM + '.jsonl')).read_bytes())
-            (sample / 'microphone.wav').write_bytes((root / (STEM + '.wav')).read_bytes())
-            (sample / 'report.json').write_text(json.dumps({'capture_id': cid, 'reported_unix_ms': start,
-                                                          'reason': 'television', 'device_name': 'Den'}))
+            original = {'event': 'turn', 'turn_id': 'test-turn', 'capture_id': cid,
+                        'session_id': 'synthetic', 'recording': STEM,
+                        'start_ms': start, 'user_end_ms': start + 2500, 'end_ms': start + 6200,
+                        'transcript': 'background false activation', 'reply': 'Synthetic reply'}
+            report_turn = {**original, 'turn_id': 'report-turn', 'capture_id': 'c' * 32,
+                           'start_ms': start + 4000, 'user_end_ms': start + 5000,
+                           'transcript': 'That was a false wake'}
+            marker = {'event': 'false_wake', 'capture_id': cid, 'turn_id': 'report-turn',
+                      'unix_ms': start + 6100, 'reason': 'television', 'session_id': 'synthetic'}
+            (root / 'turns.jsonl').write_text(''.join(json.dumps(r) + '\n' for r in [original, report_turn, marker]))
             response = await self.client.get('/api/negative-samples')
             rows = await response.json()
-            self.assertEqual(rows[0]['reason'], 'television')
-            self.assertEqual(rows[0]['capture_id'], cid)
-            response = await self.client.get(f'/api/negative-samples/{cid}/microphone.wav')
-            self.assertEqual(response.status, 200)
-            self.assertTrue((await response.read()).startswith(b'RIFF'))
-            response = await self.client.get(f'/api/negative-samples/{cid}/other.json')
-            self.assertEqual(response.status, 404)
-            response = await self.client.delete(f'/api/negative-samples/{cid}')
+            self.assertEqual(rows[0]['turn_count'], 1)
+            self.assertFalse((root / 'negative-samples').exists())
+            response = await self.client.post(f'/api/negative-samples/{cid}/export')
             self.assertEqual(response.status, 403)
+            response = await self.client.post(f'/api/negative-samples/{cid}/export',
+                                              headers={'X-Requested-With': 'XMLHttpRequest'})
+            self.assertEqual(response.status, 200, await response.text())
+            response = await self.client.get(f'/api/negative-samples/{cid}/download')
+            import zipfile
+            with zipfile.ZipFile(io.BytesIO(await response.read())) as archive:
+                manifest = json.loads(archive.read('manifest.json'))
+                self.assertEqual([t['turn_id'] for t in manifest['turns']], ['test-turn'])
+                self.assertTrue(archive.read('000-input.wav').startswith(b'RIFF'))
+                self.assertTrue(archive.read('000-output.wav').startswith(b'RIFF'))
+            (root / 'turns.jsonl').unlink()
+            response = await self.client.get('/api/negative-samples')
+            saved = await response.json()
+            self.assertTrue(saved[0]['exported'])
+            self.assertEqual(saved[0]['id'], cid)
             response = await self.client.delete(f'/api/negative-samples/{cid}',
                                                 headers={'X-Requested-With': 'XMLHttpRequest'})
             self.assertEqual(response.status, 200)
-            self.assertFalse(sample.exists())
+            self.assertFalse((root / 'negative-samples' / (cid + '.zip')).exists())
             self.assertTrue((root / (STEM + '.wav')).exists())
 
-    async def test_to_review_is_separate_from_training_samples(self):
+    async def test_review_exports_five_minute_window_including_request(self):
         self.status['logged_in'] = True
         with tempfile.TemporaryDirectory() as folder, patch.object(viewer, 'ROOT', Path(folder)):
             root = Path(folder)
             start = fixture(root)
             cid = 'c' * 32
-            sample = root / 'to-review' / cid
-            sample.mkdir(parents=True)
-            for original, target in [('.jsonl', 'source.jsonl'), ('.wav', 'microphone.wav'),
-                                     ('-output.wav', 'reply.wav')]:
-                (sample / target).write_bytes((root / (STEM + original)).read_bytes())
-            (sample / 'report.json').write_text(json.dumps({'capture_id': cid, 'reported_unix_ms': start,
-                                                          'reason': 'cut off reply', 'type': 'review_requested'}))
+            row = {'event': 'turn', 'turn_id': cid, 'capture_id': cid,
+                   'session_id': 'before-reconnect', 'conversation_id': 'conversation1', 'recording': STEM,
+                   'start_ms': start, 'user_end_ms': start + 2500, 'end_ms': start + 6200,
+                   'transcript': 'review this', 'reply': ''}
+            old = {**row, 'turn_id': 'old', 'start_ms': start - 600000, 'end_ms': start - 590000}
+            other = {**row, 'turn_id': 'other-device', 'session_id': 'other', 'conversation_id': 'conversation2'}
+            marker = {'event': 'review_requested', 'capture_id': cid, 'turn_id': cid,
+                      'unix_ms': start + 6000, 'reason': 'misheard me', 'session_id': 'synthetic', 'conversation_id': 'conversation1'}
+            (root / 'turns.jsonl').write_text(''.join(json.dumps(r) + '\n' for r in [old, other, row, marker]))
             response = await self.client.get('/api/to-review')
             rows = await response.json()
-            self.assertEqual(rows[0]['reason'], 'cut off reply')
-            self.assertTrue(rows[0]['has_reply_audio'])
-            response = await self.client.get(f'/api/to-review/{cid}/reply.wav')
-            self.assertTrue((await response.read()).startswith(b'RIFF'))
+            self.assertEqual(rows[0]['turn_count'], 1)
+            self.assertEqual(rows[0]['reason'], 'misheard me')
             response = await self.client.get('/api/negative-samples')
             self.assertEqual(await response.json(), [])
+            response = await self.client.post(f'/api/to-review/{cid}/export',
+                                              headers={'X-Requested-With': 'XMLHttpRequest'})
+            self.assertEqual(response.status, 200, await response.text())
+
+    async def test_report_cannot_export_itself_as_a_negative(self):
+        self.status['logged_in'] = True
+        with tempfile.TemporaryDirectory() as folder, patch.object(viewer, 'ROOT', Path(folder)):
+            root = Path(folder)
+            start = fixture(root)
+            cid = 'b' * 32
+            rows = [{'event': 'turn', 'turn_id': 'report', 'capture_id': cid},
+                    {'event': 'false_wake', 'turn_id': 'report', 'capture_id': cid, 'unix_ms': start}]
+            (root / 'turns.jsonl').write_text(''.join(json.dumps(r) + '\n' for r in rows))
+            response = await self.client.post(f'/api/negative-samples/{cid}/export',
+                                              headers={'X-Requested-With': 'XMLHttpRequest'})
+            self.assertEqual(response.status, 409)
+            self.assertFalse((root / 'negative-samples').exists())
 
     async def test_cookie_validation_and_fail_closed(self):
         self.status['logged_in']=True

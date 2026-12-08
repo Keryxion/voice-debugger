@@ -314,7 +314,7 @@ async function showNegatives(){
 function renderNegatives(){
  const list=$('#negative-items');list.replaceChildren();
  const query=$('#negative-filter').value.toLowerCase();
- const visible=negativeSamples.filter(s=>`${s.device_name||''} ${s.wake_word||''} ${s.reason||''} ${s.capture_id}`.toLowerCase().includes(query));
+ const visible=negativeSamples.filter(s=>`${s.device_name||''} ${s.wake_word||''} ${s.reason||''} ${s.id}`.toLowerCase().includes(query));
  list.append(node('p','helper',`${visible.length} of ${negativeSamples.length} saved samples`));
  for(const s of visible){
   const card=node('article','negative-sample');
@@ -322,17 +322,25 @@ function renderNegatives(){
   card.append(node('p','',`Captured ${date(s.captured_unix_ms||s.reported_unix_ms)} · Reported ${date(s.reported_unix_ms)}`));
   card.append(node('p','',s.reason||'No reason provided'));
   if(s.transcript)card.append(node('blockquote','',s.transcript));
-  const player=node('audio');player.controls=true;player.preload='none';
-  player.src=`api/${libraryFolder}/${s.capture_id}/microphone.wav`;
-  player.onloadedmetadata=()=>{player.currentTime=s.audio_offset_seconds||0;};
-  player.onplay=()=>document.querySelectorAll('audio').forEach(a=>{if(a!==player)a.pause();});
-  if(s.has_reply_audio){const reply=node('audio');reply.controls=true;reply.preload='none';reply.src=`api/${libraryFolder}/${s.capture_id}/reply.wav`;card.append(node('p','','Reply audio'),reply);}
-  card.append(player,node('p','helper','Playback starts near the reported capture. Download includes the source microphone recording and pre-roll.'));
-  for(const [file,label] of [['microphone.wav','Download microphone WAV'],...(s.has_reply_audio?[['reply.wav','Download reply WAV']]:[]),['report.json','Download report'],['source.jsonl','Download timeline']]){
-   const link=node('a','sample-download',label);link.href=`api/${libraryFolder}/${s.capture_id}/${file}`;link.download=`${s.capture_id}-${file}`;card.append(link);
+  card.append(node('p','helper',`${s.turn_count} eligible turns · ${s.available?'Source audio available':'Source unavailable or report turn excluded'}`));
+  for(const t of s.available?(s.turns||[]):[]){
+   const details=node('details');details.append(node('summary','',`${date(t.start_ms)} · ${t.transcript||'No transcript'}`));
+   for(const [direction,label,start,end] of [['input','Microphone',t.start_ms,t.user_end_ms],['output','Reply',t.user_end_ms,t.end_ms]]){
+    const player=node('audio');player.controls=true;player.preload='none';
+    const params=new URLSearchParams({direction,start,end});if(direction==='output')params.set('turn_id',t.turn_id);
+    player.src=`api/recordings/${t.recording}/audio?${params}`;
+    player.onplay=()=>document.querySelectorAll('audio').forEach(a=>{if(a!==player)a.pause();});
+    details.append(node('p','',label),player);
+   }
+   card.append(details);
   }
-  const remove=node('button','danger','Delete sample');
-  remove.onclick=async()=>{try{await api(`api/${libraryFolder}/${s.capture_id}`,{method:'DELETE',headers:{'X-Requested-With':'XMLHttpRequest'}});await showNegatives();}catch(e){notice(e.message);}};
+  const folder=libraryFolder;
+  const exportButton=node('button','',s.exported?'Export again':'Export audio');exportButton.disabled=!s.available;
+  exportButton.onclick=async()=>{exportButton.disabled=true;try{await api(`api/${folder}/${s.id}/export`,{method:'POST',headers:{'X-Requested-With':'XMLHttpRequest'}});await showNegatives();}catch(e){notice(e.message);exportButton.disabled=false;}};
+  card.append(exportButton);
+  if(s.exported){const link=node('a','sample-download','Download ZIP');link.href=`api/${folder}/${s.id}/download`;link.download=`${s.id}.zip`;card.append(link);}
+  const remove=node('button','danger','Delete export');remove.disabled=!s.exported;
+  remove.onclick=async()=>{try{await api(`api/${folder}/${s.id}`,{method:'DELETE',headers:{'X-Requested-With':'XMLHttpRequest'}});await showNegatives();}catch(e){notice(e.message);}};
   card.append(remove);list.append(card);
  }
 }
