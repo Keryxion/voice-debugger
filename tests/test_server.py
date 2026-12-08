@@ -412,6 +412,28 @@ class AuthTests(unittest.IsolatedAsyncioTestCase):
             self.assertFalse(sample.exists())
             self.assertTrue((root / (STEM + '.wav')).exists())
 
+    async def test_to_review_is_separate_from_training_samples(self):
+        self.status['logged_in'] = True
+        with tempfile.TemporaryDirectory() as folder, patch.object(viewer, 'ROOT', Path(folder)):
+            root = Path(folder)
+            start = fixture(root)
+            cid = 'c' * 32
+            sample = root / 'to-review' / cid
+            sample.mkdir(parents=True)
+            for original, target in [('.jsonl', 'source.jsonl'), ('.wav', 'microphone.wav'),
+                                     ('-output.wav', 'reply.wav')]:
+                (sample / target).write_bytes((root / (STEM + original)).read_bytes())
+            (sample / 'report.json').write_text(json.dumps({'capture_id': cid, 'reported_unix_ms': start,
+                                                          'reason': 'cut off reply', 'type': 'review_requested'}))
+            response = await self.client.get('/api/to-review')
+            rows = await response.json()
+            self.assertEqual(rows[0]['reason'], 'cut off reply')
+            self.assertTrue(rows[0]['has_reply_audio'])
+            response = await self.client.get(f'/api/to-review/{cid}/reply.wav')
+            self.assertTrue((await response.read()).startswith(b'RIFF'))
+            response = await self.client.get('/api/negative-samples')
+            self.assertEqual(await response.json(), [])
+
     async def test_cookie_validation_and_fail_closed(self):
         self.status['logged_in']=True
         response=await self.client.get('/api/recordings',headers={'Cookie':'hermes_session=test'})

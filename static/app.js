@@ -1,12 +1,13 @@
 const $ = selector => document.querySelector(selector);
 const webuiPath = document.body.dataset.webuiPath;
 let recordings = [], current = null, generation = 0;
+let libraryFolder='negative-samples';
 const date = ms => new Date(ms).toLocaleString(undefined, {month:'short',day:'numeric',hour:'2-digit',minute:'2-digit',second:'2-digit'});
 let resizeObservers=[];
 const seconds = n => `${Math.max(0,n).toFixed(1)}s`;
 function node(tag, cls, text) { const el=document.createElement(tag);if(cls)el.className=cls;if(text!==undefined)el.textContent=text;return el; }
 async function api(url, options) {
- const res=await fetch(url, options); if(res.status===401){$('#login').hidden=false;$('#workspace').hidden=true;$('#empty').hidden=true;throw Error('Sign in to view recordings.');}
+ const res=await fetch(url, options); if(res.status===401){$('#login').hidden=false;$('#negative-library').hidden=true;$('#workspace').hidden=true;$('#empty').hidden=true;throw Error('Sign in to view recordings.');}
  if(!res.ok)throw Error(await res.text());return res.json();
 }
 function notice(text){$('#notice').textContent=text;}
@@ -18,7 +19,8 @@ function recordingURL(id, replace=false){
  if(url.href!==location.href)history[replace?'replaceState':'pushState'](null,'',url);
 }
 async function openRecordingURL(){
- if(new URL(location.href).searchParams.get('view')==='negative-samples'){await showNegatives();return;}
+ const view=new URL(location.href).searchParams.get('view');
+ if(['negative-samples','to-review'].includes(view)){libraryFolder=view;await showNegatives();return;}
  const path=location.pathname.slice(new URL(document.baseURI).pathname.length);
  const id=path.startsWith('recordings/')?path.slice('recordings/'.length):new URL(location.href).searchParams.get('recording');
  if(!id){clearSelection(false);renderList();return;}
@@ -303,9 +305,10 @@ refresh().then(openRecordingURL);
 
 let negativeSamples=[];
 async function showNegatives(){
- clearSelection();const url=new URL(location.href);url.searchParams.set('view','negative-samples');history.replaceState(null,'',url);$('#empty').hidden=true;$('#negative-library').hidden=false;
- $('#title').textContent='Negative training samples';
- try{negativeSamples=await api('api/negative-samples');renderNegatives();notice('');}
+ clearSelection();const url=new URL(location.href);url.searchParams.set('view',libraryFolder);history.replaceState(null,'',url);$('#empty').hidden=true;$('#negative-library').hidden=false;
+ $('#title').textContent=libraryFolder==='to-review'?'To review':'Negative training samples';
+ $('#library-heading').textContent=libraryFolder==='to-review'?'Conversations flagged for review':'Reported false wakes';
+ try{negativeSamples=await api(`api/${libraryFolder}`);renderNegatives();notice('');}
  catch(e){notice(e.message);}
 }
 function renderNegatives(){
@@ -315,23 +318,25 @@ function renderNegatives(){
  list.append(node('p','helper',`${visible.length} of ${negativeSamples.length} saved samples`));
  for(const s of visible){
   const card=node('article','negative-sample');
-  card.append(node('h3','',`${s.device_name||'Unnamed device'} · ${s.wake_word||'Wake word'}`));
+  card.append(node('h3','',`${s.device_name||'Unnamed device'}${s.wake_word?' · '+s.wake_word:''}`));
   card.append(node('p','',`Captured ${date(s.captured_unix_ms||s.reported_unix_ms)} · Reported ${date(s.reported_unix_ms)}`));
   card.append(node('p','',s.reason||'No reason provided'));
   if(s.transcript)card.append(node('blockquote','',s.transcript));
   const player=node('audio');player.controls=true;player.preload='none';
-  player.src=`api/negative-samples/${s.capture_id}/microphone.wav`;
+  player.src=`api/${libraryFolder}/${s.capture_id}/microphone.wav`;
   player.onloadedmetadata=()=>{player.currentTime=s.audio_offset_seconds||0;};
   player.onplay=()=>document.querySelectorAll('audio').forEach(a=>{if(a!==player)a.pause();});
+  if(s.has_reply_audio){const reply=node('audio');reply.controls=true;reply.preload='none';reply.src=`api/${libraryFolder}/${s.capture_id}/reply.wav`;card.append(node('p','','Reply audio'),reply);}
   card.append(player,node('p','helper','Playback starts near the reported capture. Download includes the source microphone recording and pre-roll.'));
-  for(const [file,label] of [['microphone.wav','Download WAV'],['report.json','Download report'],['source.jsonl','Download timeline']]){
-   const link=node('a','sample-download',label);link.href=`api/negative-samples/${s.capture_id}/${file}`;link.download=`${s.capture_id}-${file}`;card.append(link);
+  for(const [file,label] of [['microphone.wav','Download microphone WAV'],...(s.has_reply_audio?[['reply.wav','Download reply WAV']]:[]),['report.json','Download report'],['source.jsonl','Download timeline']]){
+   const link=node('a','sample-download',label);link.href=`api/${libraryFolder}/${s.capture_id}/${file}`;link.download=`${s.capture_id}-${file}`;card.append(link);
   }
   const remove=node('button','danger','Delete sample');
-  remove.onclick=async()=>{try{await api(`api/negative-samples/${s.capture_id}`,{method:'DELETE',headers:{'X-Requested-With':'XMLHttpRequest'}});await showNegatives();}catch(e){notice(e.message);}};
+  remove.onclick=async()=>{try{await api(`api/${libraryFolder}/${s.capture_id}`,{method:'DELETE',headers:{'X-Requested-With':'XMLHttpRequest'}});await showNegatives();}catch(e){notice(e.message);}};
   card.append(remove);list.append(card);
  }
 }
-$('#show-negatives').onclick=showNegatives;
+$('#show-negatives').onclick=()=>{libraryFolder='negative-samples';showNegatives();};
+$('#show-review').onclick=()=>{libraryFolder='to-review';showNegatives();};
 $('#refresh-negatives').onclick=showNegatives;
 $('#negative-filter').oninput=renderNegatives;

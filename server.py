@@ -522,15 +522,17 @@ async def index(request):
 
 
 
-def negative_path(capture_id, filename=None):
+def negative_path(capture_id, filename=None, collection='negative-samples'):
+    if collection not in ('negative-samples', 'to-review'):
+        raise web.HTTPNotFound()
     if not re.fullmatch(r'[a-f0-9]{32}', capture_id):
         raise web.HTTPNotFound()
-    root = ROOT / 'negative-samples'
+    root = ROOT / collection
     path = root / capture_id
     if root.is_symlink() or path.is_symlink():
         raise web.HTTPNotFound()
     if filename is not None:
-        if filename not in ('microphone.wav', 'report.json', 'source.jsonl'):
+        if filename not in ('microphone.wav', 'reply.wav', 'report.json', 'source.jsonl'):
             raise web.HTTPNotFound()
         path = path / filename
         if path.is_symlink():
@@ -538,15 +540,15 @@ def negative_path(capture_id, filename=None):
     return path
 
 
-def list_negatives():
+def list_negatives(collection='negative-samples'):
     samples = []
-    for directory in (ROOT / 'negative-samples').glob('*'):
+    for directory in (ROOT / collection).glob('*'):
         try:
-            if not negative_path(directory.name, 'microphone.wav').is_file():
+            if not negative_path(directory.name, 'microphone.wav', collection).is_file():
                 continue
-            report = json.loads(negative_path(directory.name, 'report.json').read_text())
+            report = json.loads(negative_path(directory.name, 'report.json', collection).read_text())
             events = []
-            for line in negative_path(directory.name, 'source.jsonl').read_text().splitlines():
+            for line in negative_path(directory.name, 'source.jsonl', collection).read_text().splitlines():
                 try:
                     event = json.loads(line)
                     if isinstance(event, dict):
@@ -567,6 +569,7 @@ def list_negatives():
                           and e.get('direction') == 'input' and stamp(e) >= captured - 1200), {})
             samples.append({**report, 'capture_id': cid, 'captured_unix_ms': captured,
                             'transcript': transcript,
+                            'has_reply_audio': negative_path(directory.name, 'reply.wav', collection).is_file(),
                             'audio_offset_seconds': audio.get('offset_samples', 0) / meta['rate']})
         except (OSError, ValueError, KeyError, StopIteration, web.HTTPException):
             continue  # An incomplete snapshot is not a training sample.
@@ -574,18 +577,18 @@ def list_negatives():
 
 
 async def negatives(request):
-    return web.json_response(await asyncio.to_thread(list_negatives))
+    return web.json_response(await asyncio.to_thread(list_negatives, request.match_info['collection']))
 
 
 async def negative_file(request):
-    path = negative_path(request.match_info['capture_id'], request.match_info['filename'])
+    path = negative_path(request.match_info['capture_id'], request.match_info['filename'], request.match_info['collection'])
     return web.FileResponse(path)
 
 
 async def delete_negative(request):
     if request.headers.get('X-Requested-With') != 'XMLHttpRequest':
         raise web.HTTPForbidden()
-    path = negative_path(request.match_info['capture_id'])
+    path = negative_path(request.match_info['capture_id'], collection=request.match_info['collection'])
     await asyncio.to_thread(shutil.rmtree, path)
     return web.json_response({'deleted': True})
 
@@ -593,9 +596,9 @@ async def delete_negative(request):
 def create_app():
     app = web.Application(middlewares=[auth])
     app.cleanup_ctx.append(lifecycle)
-    app.router.add_get('/api/negative-samples', negatives)
-    app.router.add_get('/api/negative-samples/{capture_id}/{filename}', negative_file)
-    app.router.add_delete('/api/negative-samples/{capture_id}', delete_negative)
+    app.router.add_get('/api/{collection:negative-samples|to-review}', negatives)
+    app.router.add_get('/api/{collection:negative-samples|to-review}/{capture_id}/{filename}', negative_file)
+    app.router.add_delete('/api/{collection:negative-samples|to-review}/{capture_id}', delete_negative)
     app.router.add_get('/api/recordings', sessions)
     app.router.add_post('/api/recordings/delete', delete_many)
     app.router.add_get('/api/recordings/{stem}', detail)

@@ -65,7 +65,7 @@ The sidebar updates every two seconds while the page is visible. Select a record
 `deleted/` folder inside the recording directory, removing the set from the viewer immediately
 without a confirmation dialog. Deletion requires the same WebUI login as viewing. An active recorder opens a fresh set on its next event.
 
-## Negative training samples
+## Saved voice samples
 
 Open **Negative training samples** in the sidebar to browse automatically preserved false-wake
 reports. Search by device, wake word, reason or capture ID. Each card shows the capture and report
@@ -75,10 +75,15 @@ report metadata and the original timeline. **Delete sample** permanently removes
 Requires hermes-converse's automatic preservation in
 [PR #284](https://github.com/Keryxion/hermes-converse/pull/284). It writes
 `negative-samples/<capture_id>/` under the recording directory when a report is received.
-The folder holds `microphone.wav`, `source.jsonl` and `report.json`. Audio contains the source
+The folder holds `microphone.wav`, `source.jsonl`, `report.json`, and `reply.wav` when available. Audio contains the source
 conversation context, including pre-roll. Samples survive ordinary recording expiry and remain
 until explicitly deleted. Existing JSONL reports from before preservation are not automatically
 imported. Deleted recordings are never scanned or imported.
+
+Say **“please review this”** to preserve a conversation in `to-review/<capture_id>/`.
+The **To review** sidebar view browses that folder with the same search, playback, downloads and
+explicit deletion controls, separately from negative training data. Bookmark it with
+`?view=to-review`; use `?view=negative-samples` for the negative collection.
 
 ## Authentication
 
