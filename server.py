@@ -587,7 +587,7 @@ def list_saved(collection):
         turns = selected_turns(marker, rows) or saved_turns.get(cid, [])
         try:
             available = bool(turns) and all(recording_path(t['recording'], '.jsonl').is_file()
-                                             and recording_path(t['recording'], '.wav').is_file() for t in turns)
+                                             and (kind == 'review_requested' or recording_path(t['recording'], '.wav').is_file()) for t in turns)
             path = export_path(collection, cid)
         except (KeyError, web.HTTPException):
             continue
@@ -638,7 +638,7 @@ def export_saved(collection, capture_id):
                 name = f"{len(manifest['turns']):03d}-{direction}.wav"
                 archive.writestr(name, data.getvalue())
                 entry[direction + '_clip'] = name
-            if 'input_clip' not in entry:
+            if kind == 'false_wake' and 'input_clip' not in entry:
                 raise web.HTTPConflict(text='Source microphone audio has expired or been removed.')
             manifest['turns'].append(entry)
         archive.writestr('manifest.json', json.dumps(manifest, indent=2))

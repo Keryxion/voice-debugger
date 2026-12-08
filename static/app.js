@@ -322,7 +322,7 @@ function renderNegatives(){
   card.append(node('p','',`Captured ${date(s.captured_unix_ms||s.reported_unix_ms)} · Reported ${date(s.reported_unix_ms)}`));
   card.append(node('p','',s.reason||'No reason provided'));
   if(s.transcript)card.append(node('blockquote','',s.transcript));
-  card.append(node('p','helper',`${s.turn_count} eligible turns · ${s.available?'Source audio available':'Source unavailable or report turn excluded'}`));
+  card.append(node('p','helper',`${s.turn_count} eligible turns · ${s.available?'Source recording available':'Source unavailable or report turn excluded'}`));
   for(const t of s.available?(s.turns||[]):[]){
    const details=node('details');details.append(node('summary','',`${date(t.start_ms)} · ${t.transcript||'No transcript'}`));
    for(const [direction,label,start,end] of [['input','Microphone',t.start_ms,t.user_end_ms],['output','Reply',t.user_end_ms,t.end_ms]]){
