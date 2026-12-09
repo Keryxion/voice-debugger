@@ -1,12 +1,13 @@
 [Unit]
 Description=Voice Debugger
-After=network-online.target hermes-webui.service
+After=network-online.target
 
 [Service]
 Type=simple
 WorkingDirectory=%h/voice-debugger
 ExecStart=%h/voice-debugger/.venv/bin/python %h/voice-debugger/server.py
-Environment=WEBUI_URL=http://127.0.0.1:8787
+Environment=WEBAPP_URL=http://127.0.0.1:9119
+Environment=WEBAPP_PATH=/ui
 Restart=on-failure
 RestartSec=5
 NoNewPrivileges=true

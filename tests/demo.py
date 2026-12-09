@@ -1,4 +1,4 @@
-"""Local synthetic browser QA: no private audio or WebUI credentials."""
+"""Local synthetic browser QA: no private audio or Webapp credentials."""
 import asyncio
 import json
 from pathlib import Path
@@ -21,10 +21,10 @@ async def main():
         with next(Path(root).glob('*.jsonl')).open('a') as file:
             file.write(json.dumps(election)+'\n')
         auth=web.Application()
-        async def status(request):return web.json_response({'auth_enabled':True,'logged_in':True})
-        auth.router.add_get('/api/auth/status',status)
+        async def me(request):return web.json_response({'user_id':'synthetic','provider':'basic'})
+        auth.router.add_get('/api/auth/me',me)
         runner=web.AppRunner(auth);await runner.setup();await web.TCPSite(runner,'127.0.0.1',18787).start()
-        viewer.WEBUI='http://127.0.0.1:18787'
+        viewer.WEBAPP='http://127.0.0.1:18787'
         app=web.AppRunner(viewer.create_app());await app.setup();await web.TCPSite(app,'127.0.0.1',18793).start()
         print('Synthetic preview: http://127.0.0.1:18793',flush=True)
         try:await asyncio.Event().wait()

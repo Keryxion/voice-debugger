@@ -12,15 +12,15 @@ Idle connections create no recordings; follow-ups and barge-in stay together unt
 and playback completion. Failed activations remain inspectable. Each recording shows its
 completion reason or Active. Update writer and reader together and delete old recordings.
 
-Requires Hermes WebUI authentication with `/api/auth/status` returning `auth_enabled`
-and `logged_in`, plus `/api/auth/login` for the viewer's sign-in form. Serve the viewer
-and WebUI on the same origin so the WebUI session cookie reaches both. Configure
-`WEBUI_URL` and `WEBUI_PATH` for the installation. Authentication must be enabled;
-the viewer denies recording access when it is disabled or unavailable.
+Requires the Hermes gateway Webapp (hermes-agent 1.0 or later) behind its sign-in gate, with
+`GET /api/auth/me` returning the signed-in session. Serve the viewer and the Webapp on the same
+origin so the Webapp's session cookies reach both. Configure `WEBAPP_URL` and `WEBAPP_PATH` for
+the installation. The viewer denies recording access when the Webapp is unavailable or
+answers anything but a session.
 
-Selecting a recording updates the address bar to `/voice-debugger/recordings/input-<id>`. Copy that URL to
+Selecting a recording updates the address bar to `/ui/voice-debugger/recordings/input-<id>`. Copy that URL to
 open the same recording directly, including after signing in. Browser Back and Forward follow
-recording selections. Shared links require the existing WebUI login.
+recording selections. Shared links require the existing Webapp sign-in.
 
 Select a recording to see conversation bubbles with microphone and reply playback, spectrograms,
 10 ms RMS/peak graphs, and clipping percentages. Click a graph to seek. Expand **Microphone during
@@ -63,15 +63,48 @@ button for the full group count. New recordings arriving after the click are lef
 The sidebar updates every two seconds while the page is visible. Select a recording and use
 **Delete recording** to move its microphone WAV, reply WAV and JSONL into a private
 `deleted/` folder inside the recording directory, removing the set from the viewer immediately
-without a confirmation dialog. Deletion requires the same WebUI login as viewing. An active recorder opens a fresh set on its next event.
+without a confirmation dialog. Deletion requires the same Webapp sign-in as viewing. An active recorder opens a fresh set on its next event.
 
 ## Authentication
 
-Uses the existing Hermes WebUI login. Already signed into `/ui/`? The same session cookie works
-here. Otherwise enter the WebUI password in the viewer or sign in at `/ui/login` and return.
-Each data request validates the cookie with the loopback WebUI `/api/auth/status` endpoint.
-The viewer stores no passwords or accounts. If WebUI authentication is unavailable or disabled,
-access is denied. Recording files and text require authentication; no recordings go in Git.
+Uses the Hermes gateway Webapp's sign-in. Already signed into the Webapp? The same session
+cookies work here. Otherwise follow **Sign in** in the viewer. The viewer has no password form
+and stores no passwords or accounts.
+
+Every `/api/` request forwards the browser's `Cookie` header, and nothing else, to
+`GET {WEBAPP_URL}/api/auth/me` over loopback. Only HTTP 200 with a JSON session allows the
+request. A 401 is answered with 401; any other status, a body that is not a session, a timeout
+or a connection error is answered with 503. Recording files and text require authentication;
+no recordings go in Git.
+
+The browser must send the Webapp's cookies to the viewer's path. The Webapp scopes its cookies
+to the `X-Forwarded-Prefix` it is served under: behind a proxy that strips `/ui` they are named
+`__Secure-hermes_session_…` with `Path=/ui`, and the browser does not send those to
+`/voice-debugger/`. A viewer outside the Webapp's cookie path never sees a session and answers
+401 to a signed-in browser. Two layouts work: the viewer inside the Webapp's mount, which is
+what `deploy/` sets up (the Webapp at `/ui/`, the viewer at `/ui/voice-debugger/`), or the Webapp
+at the root of the origin (no prefix, `Path=/`, `WEBAPP_PATH=/`) with the viewer at any path.
+
+The Webapp's sign-in page returns only to a path inside its own mount (`next` is a same-origin
+path taken relative to it). When the viewer is served inside `WEBAPP_PATH`, **Sign in** opens
+`{WEBAPP_PATH}/login?next=…` and returns to the recording that was open. Otherwise it opens
+`{WEBAPP_PATH}/` in a new tab; sign in there, return and choose **I'm signed in**.
+
+The Webapp renews an expired access token from the refresh cookie while answering the check,
+so the viewer keeps working for as long as the Webapp sign-in lasts. The renewed cookies are
+not passed back to the browser; it gets its own the next time it loads the Webapp. That is
+safe with the password provider, whose refresh tokens stay valid after use. A provider that
+rotates refresh tokens and detects reuse can end the sign-in when the viewer's check spends
+one, so open the Webapp before the viewer once the access token has expired.
+
+Each renewal writes a `refresh_success` record to the Webapp's audit log, and a browser still
+holding the old cookies would cause one on every request. So an answer that renewed the session
+is reused for 60 seconds for requests carrying exactly the same `Cookie` header: about one
+renewal a minute while the viewer is open, until the browser loads the Webapp. During those 60
+seconds a sign-out in the Webapp is not yet seen by the viewer. A session the Webapp accepts
+without renewing is checked on every request, and a 401 or 503 is never reused.
+
+`WEBUI_URL` and `WEBUI_PATH` (the earlier hermes-webui integration) are no longer read.
 
 ## Run
 
@@ -86,8 +119,9 @@ RECORDINGS_DIR="$HOME/.hermes/logs/converse-recordings" .venv/bin/python server.
 Recordings default to `$HERMES_HOME/logs/converse-recordings`, with `HERMES_HOME` defaulting to
 `~/.hermes`. `RECORDINGS_DIR` overrides the recording directory.
 
-Listens only on `127.0.0.1:8793`. `WEBUI_URL` defaults to `http://127.0.0.1:8787` and `PORT` to 8793.
-Traefik strips `/voice-debugger` before forwarding. Frontend assets are local, without a CDN or build.
+Listens only on `127.0.0.1:8793`. `WEBAPP_URL` defaults to `http://127.0.0.1:9119`, `WEBAPP_PATH` to
+`/ui` and `PORT` to 8793.
+Traefik strips the viewer's URL prefix before forwarding. Frontend assets are local, without a CDN or build.
 Enable capture in hermes-converse separately with `HERMES_VOICE_DEBUG=1` and
 `HERMES_CONVERSE_SERVER_RECORDING=1` in the gateway service environment, then restart that service.
 
@@ -113,14 +147,19 @@ systemctl --user enable --now voice-debugger
 The service uses the current user's Hermes home. For a custom home or recording location, set
 `HERMES_HOME` or `RECORDINGS_DIR` in a systemd service override, and add that recording
 directory's parent to `ReadWritePaths` so deletion is permitted even if the recording
-directory is removed and recreated. Set `WEBUI_URL` when the local
-WebUI listens on another address. Set `WEBUI_PATH` when its same-origin browser mount differs
-from `/ui` (use `/` for a root mount).
+directory is removed and recreated. The unit sets `WEBAPP_URL=http://127.0.0.1:9119` and
+`WEBAPP_PATH=/ui`. Change `WEBAPP_URL` when the gateway's Webapp (`webapp.host` and `webapp.port`
+in the Hermes config) listens on another loopback address. Change `WEBAPP_PATH` when its
+same-origin browser mount differs from `/ui` (use `/` for a root mount).
 
 For Traefik, copy `deploy/traefik.yml`, replace `hermes.example.com` with the machine's hostname,
 and adjust the entry point and certificate resolver to match its existing configuration.
 Install that edited file into Traefik's dynamic configuration directory. It routes
-`https://<hostname>/voice-debugger/` to the local service and strips the URL prefix.
+`https://<hostname>/ui/voice-debugger/` to the local service, strips the URL prefix, and redirects
+the earlier `/voice-debugger/` address there. The viewer has to sit inside the Webapp's mount
+(see [Authentication](#authentication)): the file assumes the Webapp is routed at `/ui` with a
+priority below 210. For another mount, change `/ui` in the rule, both middlewares and
+`WEBAPP_PATH` together.
 
 To update, fetch and check out the intended commit or branch, then run
 `systemctl --user restart voice-debugger`. Use `git status`, `git remote -v`, and
@@ -168,5 +207,5 @@ node --test tests/test_sidebar.cjs
 ```
 
 For a **local synthetic-only** browser preview: `python tests/demo.py`, then open
-`http://127.0.0.1:18793`. This runs a test WebUI status stub and generated tones in a temporary
+`http://127.0.0.1:18793`. This runs a test Webapp session stub and generated tones in a temporary
 directory; it is not a production authentication mode and must not be deployed as the service.

@@ -1,17 +1,30 @@
+# The viewer is served inside the Webapp's mount (/ui), at /ui/voice-debugger/. The Webapp scopes
+# its session cookies to that mount (Path=/ui), so a viewer anywhere else never receives them and
+# cannot authenticate anyone. This router must outrank the Webapp's own /ui router.
 http:
   routers:
     voice-debugger:
-      rule: "Host(`hermes.example.com`) && (Path(`/voice-debugger`) || PathPrefix(`/voice-debugger/`))"
+      rule: "Host(`hermes.example.com`) && (Path(`/ui/voice-debugger`) || PathPrefix(`/ui/voice-debugger/`))"
       priority: 210
       entryPoints: [websecure]
       service: voice-debugger
       middlewares: [voice-debugger-slash, voice-debugger-strip]
       tls: {certResolver: le, domains: [{main: "hermes.example.com"}]}
+    # The viewer's earlier address, kept as a redirect.
+    voice-debugger-moved:
+      rule: "Host(`hermes.example.com`) && (Path(`/voice-debugger`) || PathPrefix(`/voice-debugger/`))"
+      priority: 210
+      entryPoints: [websecure]
+      service: noop@internal
+      middlewares: [voice-debugger-moved]
+      tls: {certResolver: le, domains: [{main: "hermes.example.com"}]}
   middlewares:
     voice-debugger-slash:
-      redirectRegex: {regex: "^(https?://[^/]+/voice-debugger)$", replacement: "${1}/", permanent: true}
+      redirectRegex: {regex: "^(https?://[^/]+/ui/voice-debugger)$", replacement: "${1}/", permanent: true}
     voice-debugger-strip:
-      stripPrefix: {prefixes: ["/voice-debugger"]}
+      stripPrefix: {prefixes: ["/ui/voice-debugger"]}
+    voice-debugger-moved:
+      redirectRegex: {regex: "^(https?://[^/]+)/voice-debugger(?:/(.*))?$", replacement: "${1}/ui/voice-debugger/${2}"}
   services:
     voice-debugger:
       loadBalancer: {servers: [{url: "http://127.0.0.1:8793"}]}

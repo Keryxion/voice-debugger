@@ -1,12 +1,21 @@
 const $ = selector => document.querySelector(selector);
-const webuiPath = document.body.dataset.webuiPath;
 let recordings = [], current = null, generation = 0;
 const date = ms => new Date(ms).toLocaleString(undefined, {month:'short',day:'numeric',hour:'2-digit',minute:'2-digit',second:'2-digit'});
 let resizeObservers=[];
 const seconds = n => `${Math.max(0,n).toFixed(1)}s`;
 function node(tag, cls, text) { const el=document.createElement(tag);if(cls)el.className=cls;if(text!==undefined)el.textContent=text;return el; }
+// The Webapp's sign-in returns only to a path inside its own mount (`next` is taken relative to
+// it), so a return link exists only when this page is served there; null otherwise.
+function signInURL(mount,pathname,search){
+ return pathname.startsWith(`${mount}/`)?`${mount}/login?next=${encodeURIComponent(pathname.slice(mount.length)+search)}`:null;
+}
+function showLogin(){
+ const link=$('#sign-in'),url=signInURL(link.dataset.webappPath,location.pathname,location.search);
+ if(url){link.href=url;link.removeAttribute('target');}
+ $('#login').hidden=false;
+}
 async function api(url, options) {
- const res=await fetch(url, options); if(res.status===401){$('#login').hidden=false;$('#workspace').hidden=true;$('#empty').hidden=true;throw Error('Sign in to view recordings.');}
+ const res=await fetch(url, options); if(res.status===401){showLogin();$('#workspace').hidden=true;$('#empty').hidden=true;throw Error('Sign in to view recordings.');}
  if(!res.ok)throw Error(await res.text());return res.json();
 }
 function notice(text){$('#notice').textContent=text;}
@@ -293,7 +302,6 @@ async function liveUpdates(){
 }
 document.addEventListener('visibilitychange',()=>{if(!document.hidden)refresh(true);});
 setTimeout(liveUpdates,2000);
-$('#login-form').onsubmit=async e=>{e.preventDefault();const form=e.target;const button=form.querySelector('button');button.disabled=true;$('#login-error').textContent='';try{const res=await fetch(`${webuiPath}/api/auth/login`,{method:'POST',headers:{'Content-Type':'application/json'},body:JSON.stringify({password:form.password.value})});if(!res.ok)throw Error(res.status===429?'Too many attempts. Try again in a minute.':'Invalid WebUI password.');form.reset();await refresh();await openRecordingURL();}catch(err){$('#login-error').textContent=err.message;}finally{button.disabled=false;}};
 $('#window-form').onsubmit=e=>{e.preventDefault();if(!current)return;const start=current.start+Number($('#window-start').value)*1000,end=start+Math.min(120,Number($('#window-length').value))*1000;$('#window-audio').replaceChildren(audioPanel(current,'input',start,end,'Microphone inspection',generation));};
 $('#load-events').onclick=async()=>{if(!current)return;try{$('#events').textContent=(await api(`api/recordings/${current.id}/events`)).map(e=>JSON.stringify(e)).join('\n');}catch(e){notice(e.message);}};
 window.addEventListener('popstate',openRecordingURL);
