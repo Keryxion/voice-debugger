@@ -65,6 +65,35 @@ The sidebar updates every two seconds while the page is visible. Select a record
 `deleted/` folder inside the recording directory, removing the set from the viewer immediately
 without a confirmation dialog. Deletion requires the same WebUI login as viewing. An active recorder opens a fresh set on its next event.
 
+## False-wake reports and review requests
+
+The sidebar's **Negative training samples** view lists automatically preserved wake captures,
+with microphone/reply playback, reason, time and downloads for WAVs and report metadata.
+“That was a false wake” saves the targeted capture immediately in
+`negative-samples/<capture_id>/`, alongside the marker in the server's bounded turn log.
+The report turn's microphone and reply are excluded; a self-reporting wake cannot become a
+negative sample. Saved captures survive normal source retention until explicitly deleted.
+There is no separate negative export step. **Delete negative sample** removes that saved folder.
+
+**To review** browses review markers. “Please review this” asks “What should I look at?” unless
+a reason was given inline; an unanswered question records an empty reason. Review requests do
+not request standby or move files. **Export audio** later selects about the preceding five
+minutes from the same conversation, including the request turn when present. Reply clips start
+at the review cutoff and include all reconnect source sets. A ZIP contains per-turn WAVs and
+`manifest.json`, published atomically in `to-review/<request_turn_id>.zip`. Source recordings
+expire by age/count; the turn log has size-only retention and no age expiry. Export before
+sources disappear. Exported ZIPs remain browsable after log rotation until **Delete export**.
+Exports build one at a time on a dedicated worker, writing the ZIP directly to a private
+temporary file before atomic publication. Queued exports wait asynchronously; reads and
+unrelated deletions retain their own worker capacity. Deletion supersedes queued rebuilds
+for that ZIP. If selected source audio disappears during a rebuild, the previous ZIP is kept;
+a genuinely empty audio selection remains valid.
+
+Both views support search and bookmarks (`?view=negative-samples`, `?view=to-review`) and use
+the existing WebUI authentication. Requires the revised writer in
+[hermes-converse PR #284](https://github.com/Keryxion/hermes-converse/pull/284).
+Deleted working recordings are never imported or used as negative training samples.
+
 ## Authentication
 
 Uses the existing Hermes WebUI login. Already signed into `/ui/`? The same session cookie works

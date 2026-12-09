@@ -1,12 +1,13 @@
 const $ = selector => document.querySelector(selector);
 const webuiPath = document.body.dataset.webuiPath;
 let recordings = [], current = null, generation = 0;
+let libraryFolder='negative-samples', navigation=0;
 const date = ms => new Date(ms).toLocaleString(undefined, {month:'short',day:'numeric',hour:'2-digit',minute:'2-digit',second:'2-digit'});
 let resizeObservers=[];
 const seconds = n => `${Math.max(0,n).toFixed(1)}s`;
 function node(tag, cls, text) { const el=document.createElement(tag);if(cls)el.className=cls;if(text!==undefined)el.textContent=text;return el; }
 async function api(url, options) {
- const res=await fetch(url, options); if(res.status===401){$('#login').hidden=false;$('#workspace').hidden=true;$('#empty').hidden=true;throw Error('Sign in to view recordings.');}
+ const res=await fetch(url, options); if(res.status===401){$('#login').hidden=false;$('#negative-library').hidden=true;$('#workspace').hidden=true;$('#empty').hidden=true;throw Error('Sign in to view recordings.');}
  if(!res.ok)throw Error(await res.text());return res.json();
 }
 function notice(text){$('#notice').textContent=text;}
@@ -14,17 +15,20 @@ let refreshing=false,groupDeleting=false;
 function recordingURL(id, replace=false){
  const url=new URL(location.href);
  url.pathname=new URL(id?`recordings/${id}`:'./',document.baseURI).pathname;
- url.searchParams.delete('recording');
+ url.searchParams.delete('recording');url.searchParams.delete('view');
  if(url.href!==location.href)history[replace?'replaceState':'pushState'](null,'',url);
 }
 async function openRecordingURL(){
+ const view=new URL(location.href).searchParams.get('view');
+ if(['negative-samples','to-review'].includes(view)){await showLibrary(view);return;}
  const path=location.pathname.slice(new URL(document.baseURI).pathname.length);
  const id=path.startsWith('recordings/')?path.slice('recordings/'.length):new URL(location.href).searchParams.get('recording');
  if(!id){clearSelection(false);renderList();return;}
  await select(id,false);
  if(current?.id===id)recordingURL(id,true);
 }
-function clearSelection(updateURL=true){
+function clearSelection(updateURL=true, navigate=true){
+ if(navigate)++navigation;
  if(updateURL)recordingURL(null,true);
  ++generation;current=null;resizeObservers.forEach(o=>o.disconnect());resizeObservers=[];observer.disconnect();
  document.querySelectorAll('audio').forEach(a=>{a.pause();a.removeAttribute('src');a.load();});
@@ -129,6 +133,8 @@ function renderList(){
  else for(const el of list.querySelectorAll(':scope > .helper'))el.remove();
 }
 async function select(id, updateURL=true){
+ ++navigation;
+ $('#negative-library').hidden=true;
  if(!/^input-[a-f0-9]{32}$/.test(id)){clearSelection(false);notice('Invalid recording link.');return;}
  const gen=++generation;resizeObservers.forEach(o=>o.disconnect());resizeObservers=[];observer.disconnect();document.querySelectorAll('audio').forEach(a=>a.pause());notice('Loading interaction…');
  try{
@@ -298,3 +304,81 @@ $('#window-form').onsubmit=e=>{e.preventDefault();if(!current)return;const start
 $('#load-events').onclick=async()=>{if(!current)return;try{$('#events').textContent=(await api(`api/recordings/${current.id}/events`)).map(e=>JSON.stringify(e)).join('\n');}catch(e){notice(e.message);}};
 window.addEventListener('popstate',openRecordingURL);
 refresh().then(openRecordingURL);
+
+let negativeSamples=[];
+async function libraryAction(folder,url,method){
+ const requestNavigation=navigation;
+ await api(url,{method,headers:{'X-Requested-With':'XMLHttpRequest'}});
+ if(requestNavigation===navigation&&folder===libraryFolder&&!$('#negative-library').hidden)await showNegatives();
+}
+async function showNegatives(){
+ clearSelection(true,false);
+ const folder=libraryFolder,requestGeneration=generation;
+ negativeSamples=[];$('#negative-items').replaceChildren();
+ const url=new URL(location.href);url.searchParams.set('view',folder);history.replaceState(null,'',url);$('#empty').hidden=true;$('#negative-library').hidden=false;
+ $('#title').textContent=folder==='to-review'?'To review':'Negative training samples';
+ $('#library-heading').textContent=folder==='to-review'?'Conversations flagged for review':'Reported false wakes';
+ try{
+  const rows=await api(`api/${folder}`);
+  if(requestGeneration!==generation||folder!==libraryFolder||$('#negative-library').hidden)return;
+  negativeSamples=rows;renderNegatives();notice('');
+ }catch(e){if(requestGeneration===generation&&folder===libraryFolder)notice(e.message);}
+}
+
+async function showLibrary(folder){
+ ++navigation;libraryFolder=folder;await showNegatives();
+}
+function renderNegatives(){
+ const list=$('#negative-items');list.replaceChildren();
+ const query=$('#negative-filter').value.toLowerCase();
+ const visible=negativeSamples.filter(s=>`${s.device_name||''} ${s.wake_word||''} ${s.reason||''} ${s.id}`.toLowerCase().includes(query));
+ list.append(node('p','helper',`${visible.length} of ${negativeSamples.length} reports`));
+ for(const s of visible){
+  const card=node('article','negative-sample');
+  card.append(node('h3','',`${s.device_name||'Unnamed device'}${s.wake_word?' · '+s.wake_word:''}`));
+  card.append(node('p','',`Captured ${date(s.captured_unix_ms||s.reported_unix_ms)} · Reported ${date(s.reported_unix_ms)}`));
+  card.append(node('p','',s.reason||'No reason provided'));
+  if(s.transcript)card.append(node('blockquote','',s.transcript));
+  if(libraryFolder==='negative-samples'&&s.preserved){
+   const folder='negative-samples';
+   for(const filename of ['microphone.wav',...(s.files||[])]){
+    const label=filename==='microphone.wav'?'Wake microphone':'Assistant reply';
+    const player=node('audio');player.controls=true;player.preload='none';player.src=`api/${folder}/${s.id}/${filename}`;
+    player.onplay=()=>document.querySelectorAll('audio').forEach(a=>{if(a!==player)a.pause();});
+    card.append(node('p','',label),player);
+    const link=node('a','sample-download','Download WAV');link.href=player.src;link.download=`${s.id}-${filename}`;card.append(link);
+   }
+   const metadata=node('a','sample-download','Download report');metadata.href=`api/${folder}/${s.id}/report.json`;metadata.download=`${s.id}.json`;card.append(metadata);
+   const remove=node('button','danger','Delete negative sample');
+   remove.onclick=async()=>{try{await libraryAction(folder,`api/${folder}/${s.id}`,'DELETE');}catch(e){notice(e.message);}};
+   card.append(remove);list.append(card);continue;
+  }
+
+  card.append(node('p','helper',`${s.turn_count} eligible turns · ${s.available?'Source recording available':'Source unavailable or report turn excluded'}`));
+  for(const t of s.available?(s.turns||[]):[]){
+   const details=node('details');details.append(node('summary','',`${date(t.start_ms)} · ${t.transcript||'No transcript'}`));
+   const sources=t.recordings||[t.recording];
+   for(const [direction,label,start,end,stem] of [['input','Microphone',t.start_ms,t.user_end_ms,t.recording],...sources.map((stem,i)=>['output',sources.length>1?`Reply part ${i+1}`:'Reply',t.user_end_ms,t.end_ms,stem])]){
+    const player=node('audio');player.controls=true;player.preload='none';
+    const params=new URLSearchParams({direction,start,end});if(direction==='output')params.set('turn_id',t.turn_id);
+    player.src=`api/recordings/${stem}/audio?${params}`;
+    player.onplay=()=>document.querySelectorAll('audio').forEach(a=>{if(a!==player)a.pause();});
+    details.append(node('p','',label),player);
+   }
+   card.append(details);
+  }
+  const folder=libraryFolder;
+  if(folder==='negative-samples'){card.append(node('p','helper','No saved negative capture: the target was unavailable or was the reporting turn.'));list.append(card);continue;}
+  const exportButton=node('button','',s.exported?'Export again':'Export audio');exportButton.disabled=!s.available;
+  exportButton.onclick=async()=>{exportButton.disabled=true;try{await libraryAction(folder,`api/${folder}/${s.id}/export`,'POST');}catch(e){notice(e.message);exportButton.disabled=false;}};
+  card.append(exportButton);
+  if(s.exported){const link=node('a','sample-download','Download ZIP');link.href=`api/${folder}/${s.id}/download`;link.download=`${s.id}.zip`;card.append(link);}
+  const remove=node('button','danger','Delete export');remove.disabled=!s.exported;
+  remove.onclick=async()=>{try{await libraryAction(folder,`api/${folder}/${s.id}`,'DELETE');}catch(e){notice(e.message);}};
+  card.append(remove);list.append(card);
+ }
+}
+$('#show-negatives').onclick=()=>showLibrary('negative-samples');
+$('#show-review').onclick=()=>showLibrary('to-review');
+$('#refresh-negatives').onclick=showNegatives;
+$('#negative-filter').oninput=renderNegatives;

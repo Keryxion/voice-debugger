@@ -8,3 +8,5 @@
 
 .session-day>summary,.session-device>summary{position:relative;padding-right:35px;min-height:38px}.group-trash{position:absolute;right:0;top:2px;padding:5px 7px;font-size:.9rem;line-height:1.2;background:transparent;color:#ffb3b3;border-color:transparent}.group-trash:hover{background:#352127;border-color:#764848}
 .session.missed{border-color:#805a31}.session small.outcome{overflow-wrap:anywhere}.session.missed small.outcome{color:#ffcf91}.plot-wrap.vad-energy canvas{height:120px}.plot-wrap.vad-probability canvas{height:70px}.stats .threshold{color:#ffcf91}.stats .playback{color:var(--muted)}.stats .loud{color:#ff6f61}.stats .marker{color:var(--ink)}.vad-readout{margin:4px 0}
+
+#show-negatives{margin:12px 0;width:100%}.negative-sample{border:1px solid #455363;border-radius:10px;padding:20px;margin:16px 0}.negative-sample audio{display:block;width:100%;margin:16px 0}.sample-download{display:inline-block;margin:8px 16px 8px 0}.negative-sample .danger{display:block;margin-top:12px}

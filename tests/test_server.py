@@ -1,4 +1,7 @@
 import importlib.util
+import asyncio
+from concurrent.futures import ThreadPoolExecutor
+import threading
 import io
 import json
 import os
@@ -379,9 +382,333 @@ class AuthTests(unittest.IsolatedAsyncioTestCase):
         await self.client.close();await self.webui.close();self.p.stop()
 
     async def test_every_data_route_requires_webui_session(self):
-        for path in ['/api/recordings',f'/api/recordings/{STEM}',f'/api/recordings/{STEM}/events',f'/api/recordings/{STEM}/audio?start=0&end=1000']:
+        for path in ['/api/negative-samples','/api/negative-samples/'+'b'*32+'/download','/api/recordings',f'/api/recordings/{STEM}',f'/api/recordings/{STEM}/events',f'/api/recordings/{STEM}/audio?start=0&end=1000']:
             response=await self.client.get(path)
             self.assertEqual(response.status,401)
+
+    async def test_preserved_negative_requires_no_export_and_survives_log_rotation(self):
+        self.status['logged_in'] = True
+        with tempfile.TemporaryDirectory() as folder, patch.object(viewer, 'ROOT', Path(folder)):
+            root = Path(folder)
+            start = fixture(root)
+            cid = 'b' * 32
+            row = {'event': 'turn', 'turn_id': 'original', 'capture_id': cid,
+                   'recording': STEM, 'start_ms': start, 'user_end_ms': start + 2500,
+                   'end_ms': start + 6200, 'transcript': 'background TV'}
+            marker = {'event': 'false_wake', 'capture_id': cid, 'turn_id': 'report',
+                      'unix_ms': start + 6100, 'reason': 'television'}
+            saved = root / 'negative-samples' / cid
+            saved.mkdir(parents=True)
+            (saved / 'microphone.wav').write_bytes((root / (STEM + '.wav')).read_bytes())
+            (saved / 'reply-0.wav').write_bytes((root / (STEM + '-output.wav')).read_bytes())
+            (saved / 'report.json').write_text(json.dumps({'marker': marker, 'turn': row,
+                                                         'replies': ['reply-0.wav']}))
+            response = await self.client.get('/api/negative-samples')
+            rows = await response.json()
+            self.assertTrue(rows[0]['preserved'])
+            self.assertEqual(rows[0]['id'], cid)
+            response = await self.client.get(f'/api/negative-samples/{cid}/microphone.wav')
+            self.assertEqual(response.status, 200)
+            self.assertTrue((await response.read()).startswith(b'RIFF'))
+            response = await self.client.post(f'/api/negative-samples/{cid}/export',
+                                              headers={'X-Requested-With': 'XMLHttpRequest'})
+            self.assertEqual(response.status, 400)
+            response = await self.client.delete(f'/api/negative-samples/{cid}',
+                                                headers={'X-Requested-With': 'XMLHttpRequest'})
+            self.assertEqual(response.status, 200)
+            self.assertFalse(saved.exists())
+            self.assertTrue((root / (STEM + '.wav')).exists())
+
+    async def test_review_exports_five_minute_window_including_request(self):
+        self.status['logged_in'] = True
+        with tempfile.TemporaryDirectory() as folder, patch.object(viewer, 'ROOT', Path(folder)):
+            root = Path(folder)
+            start = fixture(root)
+            cid = 'c' * 32
+            row = {'event': 'turn', 'turn_id': cid, 'capture_id': cid,
+                   'session_id': 'before-reconnect', 'conversation_id': 'conversation1', 'recording': STEM,
+                   'start_ms': start, 'user_end_ms': start + 2500, 'end_ms': start + 6200,
+                   'transcript': 'review this', 'reply': ''}
+            old = {**row, 'turn_id': 'old', 'start_ms': start - 600000, 'end_ms': start - 590000}
+            other = {**row, 'turn_id': 'other-device', 'session_id': 'other', 'conversation_id': 'conversation2'}
+            marker = {'event': 'review_requested', 'capture_id': cid, 'turn_id': cid,
+                      'unix_ms': start + 6000, 'reason': 'misheard me', 'session_id': 'synthetic', 'conversation_id': 'conversation1'}
+            (root / 'turns.jsonl').write_text(''.join(json.dumps(r) + '\n' for r in [old, other, row, marker]))
+            response = await self.client.get('/api/to-review')
+            rows = await response.json()
+            self.assertEqual(rows[0]['turn_count'], 1)
+            self.assertEqual(rows[0]['reason'], 'misheard me')
+            response = await self.client.get('/api/negative-samples')
+            self.assertEqual(await response.json(), [])
+            response = await self.client.post(f'/api/to-review/{cid}/export',
+                                              headers={'X-Requested-With': 'XMLHttpRequest'})
+            self.assertEqual(response.status, 200, await response.text())
+
+    async def test_review_reply_clip_uses_recent_window(self):
+        self.status['logged_in'] = True
+        with tempfile.TemporaryDirectory() as folder, patch.object(viewer, 'ROOT', Path(folder)):
+            root = Path(folder)
+            start = fixture(root)
+            cid = 'e' * 32
+            events = [json.loads(line) for line in (root / (STEM + '.jsonl')).read_text().splitlines()]
+            index = 0
+            for event in events:
+                if event.get('event') == 'audio' and event.get('direction') == 'output':
+                    event['turn_id'] = cid
+                    event['received_unix_ms'] = start + (10000 + index * 100 if index < 30 else 380000 + (index-30)*100)
+                    index += 1
+            (root / (STEM + '.jsonl')).write_text(''.join(json.dumps(e)+'\n' for e in events))
+            row = {'event': 'turn', 'turn_id': cid, 'session_id': 's', 'recording': STEM,
+                   'start_ms': start, 'user_end_ms': start+10000, 'end_ms': start+410000}
+            marker = {'event': 'review_requested', 'turn_id': cid, 'session_id': 's', 'unix_ms': start+660000}
+            (root / 'turns.jsonl').write_text(json.dumps(row)+'\n'+json.dumps(marker)+'\n')
+            response = await self.client.post(f'/api/to-review/{cid}/export',
+                                              headers={'X-Requested-With': 'XMLHttpRequest'})
+            self.assertEqual(response.status, 200, await response.text())
+            import zipfile
+            with zipfile.ZipFile(root / 'to-review' / (cid+'.zip')) as archive:
+                with wave.open(io.BytesIO(archive.read('000-output.wav')), 'rb') as wav:
+                    actual = wav.readframes(wav.getnframes())
+            with wave.open(str(root / (STEM+'-output.wav')), 'rb') as wav:
+                wav.setpos(3*wav.getframerate())
+                self.assertEqual(actual, wav.readframes(3*wav.getframerate()))
+
+    async def test_review_export_includes_both_reconnect_reply_parts(self):
+        self.status['logged_in'] = True
+        with tempfile.TemporaryDirectory() as folder, patch.object(viewer, 'ROOT', Path(folder)):
+            root = Path(folder)
+            start = fixture(root)
+            resumed = 'input-' + 'd' * 32
+            for suffix in ('.jsonl', '.wav', '-output.wav'):
+                (root / (resumed+suffix)).write_bytes((root / (STEM+suffix)).read_bytes())
+            with wave.open(str(root / (resumed+'-output.wav')), 'rb') as wav:
+                rate = wav.getframerate()
+                pcm = np.frombuffer(wav.readframes(wav.getnframes()), dtype='<i2') // 2
+            with wave.open(str(root / (resumed+'-output.wav')), 'wb') as wav:
+                wav.setnchannels(1);wav.setsampwidth(2);wav.setframerate(rate);wav.writeframes(pcm.tobytes())
+            for stem in (STEM, resumed):
+                events = [json.loads(line) for line in (root / (stem+'.jsonl')).read_text().splitlines()]
+                for event in events:
+                    if event.get('event') == 'audio' and event.get('direction') == 'output':
+                        event['turn_id'] = 'test-turn'
+                (root / (stem+'.jsonl')).write_text(''.join(json.dumps(e)+'\n' for e in events))
+            cid = 'c' * 32
+            row = {'event': 'turn', 'turn_id': 'test-turn', 'capture_id': 'original-capture',
+                   'session_id': 's', 'recording': STEM, 'recordings': [STEM, resumed],
+                   'start_ms': start, 'user_end_ms': start+2500, 'end_ms': start+6200}
+            marker = {'event': 'review_requested', 'turn_id': cid, 'session_id': 's', 'unix_ms': start+6100}
+            (root / 'turns.jsonl').write_text(json.dumps(row)+'\n'+json.dumps(marker)+'\n')
+            response = await self.client.post(f'/api/to-review/{cid}/export',
+                                              headers={'X-Requested-With': 'XMLHttpRequest'})
+            self.assertEqual(response.status, 200, await response.text())
+            import zipfile
+            with zipfile.ZipFile(root / 'to-review' / (cid+'.zip')) as archive:
+                manifest = json.loads(archive.read('manifest.json'))
+                parts = manifest['turns'][0]['output_clips']
+                self.assertEqual(len(parts), 2)
+                self.assertNotEqual(archive.read(parts[0]), archive.read(parts[1]))
+
+    async def test_delete_waits_for_earlier_export_and_prevents_republication(self):
+        self.status['logged_in'] = True
+        with tempfile.TemporaryDirectory() as folder, patch.object(viewer, 'ROOT', Path(folder)):
+            cid = 'f' * 32
+            destination = Path(folder) / 'to-review' / (cid + '.zip')
+            destination.parent.mkdir()
+            destination.write_bytes(b'old export')
+            started, deleting = asyncio.Event(), asyncio.Event()
+            release = threading.Event()
+            loop = asyncio.get_running_loop()
+            original_change = viewer.archive_change
+            def rebuild(collection, capture_id):
+                loop.call_soon_threadsafe(started.set)
+                if not release.wait(5):
+                    raise TimeoutError('test did not release export')
+                destination.write_bytes(b'rebuilt export')
+                return destination
+            async def observe(request, operation, *args):
+                if operation is viewer.delete_saved:
+                    deleting.set()
+                return await original_change(request, operation, *args)
+            headers = {'X-Requested-With': 'XMLHttpRequest'}
+            tasks = []
+            with patch.object(viewer, 'export_saved', rebuild), patch.object(viewer, 'archive_change', observe):
+                try:
+                    tasks.append(asyncio.create_task(self.client.post(f'/api/to-review/{cid}/export', headers=headers)))
+                    await asyncio.wait_for(started.wait(), 3)
+                    tasks.append(asyncio.create_task(self.client.delete(f'/api/to-review/{cid}', headers=headers)))
+                    await asyncio.wait_for(deleting.wait(), 3)
+                    self.assertFalse(tasks[1].done())
+                    # Neither another review ZIP nor a negative sample shares this build's lock.
+                    for collection in ('to-review', 'negative-samples'):
+                        other = 'e' * 32
+                        if collection == 'to-review':
+                            artifact = destination.parent / (other + '.zip')
+                            artifact.write_bytes(b'unrelated review')
+                        else:
+                            artifact = Path(folder) / collection / other
+                            artifact.mkdir(parents=True)
+                            (artifact / 'microphone.wav').write_bytes(b'unrelated negative')
+                        response = await asyncio.wait_for(self.client.delete(
+                            f'/api/{collection}/{other}', headers=headers), 2)
+                        self.assertEqual(response.status, 200)
+                        self.assertFalse(artifact.exists())
+                        self.assertFalse(tasks[1].done())
+                finally:
+                    release.set()
+                    responses = await asyncio.gather(*tasks)
+                self.assertEqual([r.status for r in responses], [200, 200])
+                self.assertFalse(destination.exists())
+
+    async def test_queued_exports_leave_reads_and_deletes_available(self):
+        self.status['logged_in'] = True
+        loop = asyncio.get_running_loop()
+        # One shared worker makes accidental use of the default pool observable.
+        loop.set_default_executor(ThreadPoolExecutor(max_workers=1))
+        started, queued = asyncio.Event(), asyncio.Event()
+        release = threading.Event()
+        calls, tasks = [], []
+        first, second, negative = 'a' * 32, 'b' * 32, 'c' * 32
+        with tempfile.TemporaryDirectory() as folder, patch.object(viewer, 'ROOT', Path(folder)):
+            root = Path(folder)
+            saved = root / 'negative-samples' / negative
+            saved.mkdir(parents=True)
+            (saved / 'microphone.wav').write_bytes(b'synthetic saved audio')
+            def rebuild(collection, capture_id):
+                calls.append(capture_id)
+                if capture_id == first:
+                    loop.call_soon_threadsafe(started.set)
+                    if not release.wait(10):
+                        raise TimeoutError('test did not release export')
+                destination = root / 'to-review' / (capture_id + '.zip')
+                destination.parent.mkdir(exist_ok=True)
+                destination.write_bytes(b'synthetic archive')
+                return destination
+            original_change = viewer.archive_change
+            async def observe(request, operation, *args):
+                if args == ('to-review', second):
+                    queued.set()
+                return await original_change(request, operation, *args)
+            headers = {'X-Requested-With': 'XMLHttpRequest'}
+            with patch.object(viewer, 'export_saved', rebuild), patch.object(viewer, 'archive_change', observe):
+                try:
+                    tasks.append(asyncio.create_task(self.client.post(
+                        f'/api/to-review/{first}/export', headers=headers)))
+                    await asyncio.wait_for(started.wait(), 3)
+                    tasks.append(asyncio.create_task(self.client.post(
+                        f'/api/to-review/{second}/export', headers=headers)))
+                    await asyncio.wait_for(queued.wait(), 3)
+                    response = await asyncio.wait_for(self.client.get('/api/recordings'), 2)
+                    self.assertEqual(response.status, 200)
+                    response = await asyncio.wait_for(self.client.delete(
+                        f'/api/negative-samples/{negative}', headers=headers), 2)
+                    self.assertEqual(response.status, 200)
+                    self.assertFalse(saved.exists())
+                    self.assertEqual(calls, [first])
+                finally:
+                    release.set()
+                    responses = await asyncio.gather(*tasks)
+                self.assertEqual([r.status for r in responses], [200, 200])
+                self.assertEqual(calls, [first, second])
+
+    async def test_failed_rebuild_keeps_previous_zip_and_removes_temp(self):
+        with tempfile.TemporaryDirectory() as folder, patch.object(viewer, 'ROOT', Path(folder)):
+            root = Path(folder)
+            start = fixture(root)
+            cid = 'f' * 32
+            rows = [{'event': 'turn', 'turn_id': cid, 'session_id': 'synthetic',
+                     'recording': STEM, 'start_ms': start, 'user_end_ms': start + 2500,
+                     'end_ms': start + 6000},
+                    {'event': 'review_requested', 'turn_id': cid,
+                     'session_id': 'synthetic', 'unix_ms': start + 6000}]
+            (root / 'turns.jsonl').write_text(''.join(json.dumps(row) + '\n' for row in rows))
+            destination = root / 'to-review' / (cid + '.zip')
+            destination.parent.mkdir()
+            destination.write_bytes(b'previous export')
+            with patch.object(viewer, 'clip', side_effect=OSError('synthetic source read failure')):
+                with self.assertRaises(OSError):
+                    viewer.export_saved('to-review', cid)
+            self.assertEqual(destination.read_bytes(), b'previous export')
+            self.assertEqual(list(destination.parent.iterdir()), [destination])
+
+    async def test_delete_supersedes_export_waiting_for_build_slot(self):
+        self.status['logged_in'] = True
+        with tempfile.TemporaryDirectory() as folder, patch.object(viewer, 'ROOT', Path(folder)):
+            cid = 'd' * 32
+            destination = Path(folder) / 'to-review' / (cid + '.zip')
+            destination.parent.mkdir()
+            destination.write_bytes(b'previous export')
+            slot = self.client.server.app['export_slot']
+            await slot.acquire()  # An unrelated build owns the dedicated worker.
+            queued = asyncio.Event()
+            original_change = viewer.archive_change
+            async def observe(request, operation, *args):
+                if operation is viewer.export_saved:
+                    queued.set()
+                return await original_change(request, operation, *args)
+            headers = {'X-Requested-With': 'XMLHttpRequest'}
+            with patch.object(viewer, 'archive_change', observe), patch.object(viewer, 'export_saved') as build:
+                task = asyncio.create_task(self.client.post(f'/api/to-review/{cid}/export', headers=headers))
+                try:
+                    await asyncio.wait_for(queued.wait(), 3)
+                    response = await asyncio.wait_for(self.client.delete(
+                        f'/api/to-review/{cid}', headers=headers), 2)
+                    self.assertEqual(response.status, 200)
+                    self.assertFalse(destination.exists())
+                finally:
+                    slot.release()
+                    response = await task
+                self.assertEqual(response.status, 409)
+                build.assert_not_called()
+                self.assertFalse(destination.exists())
+
+    async def test_missing_selected_audio_keeps_previous_zip(self):
+        self.status['logged_in'] = True
+        with tempfile.TemporaryDirectory() as folder, patch.object(viewer, 'ROOT', Path(folder)):
+            root = Path(folder)
+            start = fixture(root)
+            source = root / (STEM + '.jsonl')
+            events = [json.loads(line) for line in source.read_text().splitlines()]
+            for event in events:
+                if event.get('event') == 'audio' and event.get('direction') == 'output':
+                    event['turn_id'] = 'test-turn'
+            source.write_text(''.join(json.dumps(event) + '\n' for event in events))
+            cid = 'f' * 32
+            rows = [{'event': 'turn', 'turn_id': 'test-turn', 'session_id': 'synthetic',
+                     'recording': STEM, 'start_ms': start, 'user_end_ms': start + 2500,
+                     'end_ms': start + 6000},
+                    {'event': 'review_requested', 'turn_id': cid,
+                     'session_id': 'synthetic', 'unix_ms': start + 6000}]
+            (root / 'turns.jsonl').write_text(''.join(json.dumps(row) + '\n' for row in rows))
+            destination = root / 'to-review' / (cid + '.zip')
+            destination.parent.mkdir()
+            destination.write_bytes(b'previous export')
+            (root / (STEM + '-output.wav')).unlink()
+            # Interactive playback still tolerates missing audio; exports cannot silently omit it.
+            samples, _, _ = viewer.clip(STEM, 'output', start, start + 6000, 'test-turn')
+            self.assertEqual(len(samples), 0)
+            samples, _, _ = viewer.clip(STEM, 'output', start + 7000, start + 8000,
+                                        'test-turn', strict=True)
+            self.assertEqual(len(samples), 0)  # No selected chunks is a valid empty clip.
+            response = await self.client.post(f'/api/to-review/{cid}/export',
+                                               headers={'X-Requested-With': 'XMLHttpRequest'})
+            self.assertEqual(response.status, 409)
+            self.assertIn('Source audio was removed', await response.text())
+            self.assertEqual(destination.read_bytes(), b'previous export')
+            self.assertEqual(list(destination.parent.iterdir()), [destination])
+
+    async def test_report_cannot_export_itself_as_a_negative(self):
+        self.status['logged_in'] = True
+        with tempfile.TemporaryDirectory() as folder, patch.object(viewer, 'ROOT', Path(folder)):
+            root = Path(folder)
+            start = fixture(root)
+            cid = 'b' * 32
+            rows = [{'event': 'turn', 'turn_id': 'report', 'capture_id': cid},
+                    {'event': 'false_wake', 'turn_id': 'report', 'capture_id': cid, 'unix_ms': start}]
+            (root / 'turns.jsonl').write_text(''.join(json.dumps(r) + '\n' for r in rows))
+            response = await self.client.post(f'/api/negative-samples/{cid}/export',
+                                              headers={'X-Requested-With': 'XMLHttpRequest'})
+            self.assertEqual(response.status, 400)
+            self.assertFalse((root / 'negative-samples').exists())
 
     async def test_cookie_validation_and_fail_closed(self):
         self.status['logged_in']=True
