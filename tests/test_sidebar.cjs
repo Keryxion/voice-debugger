@@ -8,6 +8,7 @@ process.env.TZ='America/New_York';
 const source=fs.readFileSync(path.join(__dirname,'../static/app.js'),'utf8');
 const grouping=source.slice(source.indexOf('function recordingGroups('),source.indexOf('function renderList('));
 const group=vm.runInNewContext(`${grouping}; recordingGroups`);
+const signInURL=vm.runInNewContext(`${source.slice(source.indexOf('function signInURL('),source.indexOf('function showLogin('))}; signInURL`);
 const plain=items=>JSON.parse(JSON.stringify(group(items)));
 const row=(id,device,start,end)=>({id,device,start:Date.parse(start),end:Date.parse(end)});
 
@@ -53,4 +54,14 @@ test('sidebar outcome flags a wake that ended without a capture',()=>{
  assert.equal(outcome({...base,missed_request:false,captures:1}),'1 capture · no transcript');
  assert.equal(outcome({...base,missed_request:false,end_reason:'wake_denied'}),'No capture · wake_denied');
  assert.equal(outcome(undefined),'');
+});
+
+test('sign-in returns to this page only when it is served inside the Webapp mount',()=>{
+ const id='input-'+'a'.repeat(32);
+ assert.equal(signInURL('/ui','/voice-debugger/',''),null);
+ assert.equal(signInURL('/ui',`/voice-debugger/recordings/${id}`,''),null);
+ assert.equal(signInURL('/ui','/uik/voice-debugger/',''),null);
+ assert.equal(signInURL('/ui','/ui/voice-debugger/',''),'/ui/login?next=%2Fvoice-debugger%2F');
+ assert.equal(signInURL('/ui',`/ui/voice-debugger/recordings/${id}`,'?a=1&b=2'),`/ui/login?next=%2Fvoice-debugger%2Frecordings%2F${id}%3Fa%3D1%26b%3D2`);
+ assert.equal(signInURL('','/voice-debugger/',''),'/login?next=%2Fvoice-debugger%2F');
 });

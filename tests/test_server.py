@@ -1,3 +1,4 @@
+import asyncio
 import importlib.util
 import io
 import json
@@ -12,10 +13,19 @@ import numpy as np
 from aiohttp import web
 from aiohttp.test_utils import TestClient, TestServer
 
-spec = importlib.util.spec_from_file_location('viewer', Path(__file__).parents[1] / 'server.py')
-viewer = importlib.util.module_from_spec(spec)
-spec.loader.exec_module(viewer)
+def load_viewer():
+    spec = importlib.util.spec_from_file_location('viewer', Path(__file__).parents[1] / 'server.py')
+    module = importlib.util.module_from_spec(spec)
+    spec.loader.exec_module(module)
+    return module
+
+
+viewer = load_viewer()
 STEM = 'input-' + 'a' * 32
+# What the gateway Webapp's GET /api/auth/me answers with and without a signed-in session.
+SESSION = {'user_id': 'hermes', 'email': '', 'display_name': 'hermes', 'org_id': '', 'provider': 'basic',
+           'expires_at': 1800000000}
+UNAUTHENTICATED = {'error': 'unauthenticated', 'detail': 'Unauthorized', 'reason': 'no_cookie', 'login_url': '/login'}
 
 
 def fixture(root):
@@ -366,35 +376,146 @@ class ListingCacheTests(unittest.TestCase):
 
 class AuthTests(unittest.IsolatedAsyncioTestCase):
     async def asyncSetUp(self):
-        self.status={'auth_enabled': True,'logged_in':False}
-        async def status(request):
-            self.cookie=request.headers.get('Cookie')
-            return web.json_response(self.status)
-        app=web.Application();app.router.add_get('/api/auth/status',status)
-        self.webui=TestServer(app);await self.webui.start_server()
-        self.p=patch.object(viewer,'WEBUI',str(self.webui.make_url('')).rstrip('/'));self.p.start()
+        # A stand-in for the gateway Webapp's GET /api/auth/me. `self.me` is what it answers:
+        # a (status, body) pair, or a coroutine function for the odd cases.
+        self.me=(401,UNAUTHENTICATED);self.seen=[]
+        async def me(request):
+            self.seen.append(request)
+            if callable(self.me):return await self.me(request)
+            return web.json_response(self.me[1],status=self.me[0])
+        app=web.Application();app.router.add_get('/api/auth/me',me)
+        self.webapp=TestServer(app);await self.webapp.start_server()
+        self.patches=[patch.object(viewer,'WEBAPP',str(self.webapp.make_url('')).rstrip('/')),
+                      patch.object(viewer,'AUTH_TIMEOUT',.3)]
+        for p in self.patches:p.start()
         self.client=TestClient(TestServer(viewer.create_app()));await self.client.start_server()
 
     async def asyncTearDown(self):
-        await self.client.close();await self.webui.close();self.p.stop()
+        await self.client.close();await self.webapp.close()
+        for p in self.patches:p.stop()
 
-    async def test_every_data_route_requires_webui_session(self):
-        for path in ['/api/recordings',f'/api/recordings/{STEM}',f'/api/recordings/{STEM}/events',f'/api/recordings/{STEM}/audio?start=0&end=1000']:
-            response=await self.client.get(path)
-            self.assertEqual(response.status,401)
+    def data_requests(self):
+        ajax={'X-Requested-With':'XMLHttpRequest'}
+        return [('GET','/api/recordings',{}),('GET',f'/api/recordings/{STEM}',{}),
+                ('GET',f'/api/recordings/{STEM}/events',{}),
+                ('GET',f'/api/recordings/{STEM}/audio?start=0&end=1000',{}),
+                ('GET',f'/api/recordings/{STEM}/audio?start=0&end=1000&view=analysis',{}),
+                ('DELETE',f'/api/recordings/{STEM}',{'headers':ajax}),
+                ('POST','/api/recordings/delete',{'headers':ajax,'json':{'ids':[STEM]}}),
+                ('GET','/api/unknown',{})]
 
-    async def test_cookie_validation_and_fail_closed(self):
-        self.status['logged_in']=True
-        response=await self.client.get('/api/recordings',headers={'Cookie':'hermes_session=test'})
+    async def assert_no_handler_runs(self,expected):
+        with tempfile.TemporaryDirectory() as folder, patch.object(viewer,'ROOT',Path(folder)), \
+                patch.object(viewer,'timeline',wraps=viewer.timeline) as read, \
+                patch.object(viewer,'list_recordings',wraps=viewer.list_recordings) as listed, \
+                patch.object(viewer,'delete_recording',wraps=viewer.delete_recording) as deleted:
+            fixture(Path(folder))
+            before={p.name for p in Path(folder).iterdir()}
+            for method,path,options in self.data_requests():
+                response=await self.client.request(method,path,**options)
+                self.assertEqual(response.status,expected,f'{method} {path}')
+                self.assertNotIn(b'ynthetic',await response.read())
+            self.assertEqual((read.call_count,listed.call_count,deleted.call_count),(0,0,0))
+            self.assertEqual({p.name for p in Path(folder).iterdir()},before)
+
+    async def test_every_data_route_requires_webapp_session(self):
+        await self.assert_no_handler_runs(401)
+        self.assertEqual(len(self.seen),len(self.data_requests()))
+
+    async def test_session_allows_and_unauthenticated_denies(self):
+        self.me=(200,SESSION)
+        response=await self.client.get('/api/recordings',headers={'Cookie':'hermes_session_at=test'})
         self.assertEqual(response.status,200)
-        self.assertEqual(self.cookie,'hermes_session=test')
         self.assertEqual(response.headers['Cache-Control'],'no-store')
-        self.status['auth_enabled']=False
+        self.me=(401,UNAUTHENTICATED)
+        response=await self.client.get('/api/recordings',headers={'Cookie':'hermes_session_at=garbage'})
+        self.assertEqual(response.status,401)
+        self.assertEqual(await response.text(),'Sign in to the Hermes Webapp')
+
+    async def test_cookie_is_forwarded_verbatim_and_nothing_else(self):
+        self.me=(200,SESSION)
+        cookie='__Secure-hermes_session_at_ab12=a.b-c_d; hermes_webapp_signin_ab12=ef; other="1 2"'
+        response=await self.client.get('/api/recordings?next=/elsewhere',headers={
+            'Cookie':cookie,'Authorization':'Bearer browser-token','X-Hermes-Session-Token':'browser-token',
+            'X-Forwarded-For':'203.0.113.9','X-Forwarded-Proto':'https','X-Forwarded-Prefix':'/voice-debugger',
+            'X-Forwarded-Host':'other.example','Origin':'https://other.example'})
+        self.assertEqual(response.status,200)
+        request=self.seen[-1]
+        self.assertEqual((request.method,request.path_qs),('GET','/api/auth/me'))
+        self.assertEqual(request.headers.getall('Cookie'),[cookie])
+        self.assertEqual(request.headers['Host'],f'127.0.0.1:{self.webapp.port}')
+        for name in ('Authorization','X-Hermes-Session-Token','Origin'):
+            self.assertNotIn(name,request.headers)
+        self.assertFalse([name for name in request.headers if name.lower().startswith('x-forwarded')])
+        # Cookies the Webapp sets on its answer (a refreshed session) never reach the browser.
+        async def refreshed(request):
+            response=web.json_response(SESSION);response.set_cookie('hermes_session_at','rotated');return response
+        self.me=refreshed
+        response=await self.client.get('/api/recordings',headers={'Cookie':cookie})
+        self.assertEqual(response.status,200)
+        self.assertNotIn('Set-Cookie',response.headers)
+
+    async def test_no_cookie_is_not_a_session(self):
+        # The viewer never decides by itself: without a cookie the Webapp still answers.
         response=await self.client.get('/api/recordings')
         self.assertEqual(response.status,401)
+        self.assertEqual(self.seen[-1].headers.get('Cookie',''),'')
+
+    async def test_anything_but_a_session_or_401_fails_closed(self):
+        async def text(request):return web.Response(text='<html>ok</html>',content_type='text/html')
+        async def invalid(request):return web.Response(text='{"user_id":',content_type='application/json')
+        async def redirect(request):raise web.HTTPFound('/login')
+        async def slow(request):
+            await asyncio.sleep(2);return web.json_response(SESSION)
+        answers=[(500,{'detail':'Internal Server Error'}),(503,{'detail':"Auth provider 'basic' unreachable"}),
+                 (403,{'detail':'Forbidden'}),(400,{'detail':'Invalid Host header.'}),(404,{'detail':'Not Found'}),
+                 (200,[SESSION]),(200,None),(200,{}),(200,{'user_id':''}),(200,{'error':'unauthenticated'}),
+                 (201,SESSION),text,invalid,redirect,slow]
+        for answer in answers:
+            self.me=answer
+            response=await self.client.get('/api/recordings',headers={'Cookie':'hermes_session_at=test'})
+            self.assertEqual(response.status,503,answer)
+        self.me=slow
+        await self.assert_no_handler_runs(503)
+
+    async def test_unreachable_webapp_fails_closed(self):
+        await self.webapp.close()
+        await self.assert_no_handler_runs(503)
+
+    async def test_page_has_no_password_form_and_links_to_the_webapp(self):
+        for path,mount in [('/ui','/ui/'),('','/'),('/hermes/app','/hermes/app/')]:
+            with patch.object(viewer,'WEBAPP_PATH',path):
+                response=await self.client.get('/')
+                page=await response.text()
+            self.assertEqual(response.status,200)
+            self.assertIn(f'<a id="sign-in" data-webapp-path="{path}" href="{mount}" target="_blank" rel="noopener">Sign in</a>',page)
+            self.assertNotIn('__WEBAPP_PATH__',page)
+            self.assertNotIn('<form id="login',page)
+            self.assertNotIn('type="password"',page)
+            self.assertIn("script-src 'self'",response.headers['Content-Security-Policy'])
+            self.assertNotIn('unsafe-inline',response.headers['Content-Security-Policy'])
+        script=(viewer.STATIC/'app.js').read_text().lower()
+        for gone in ('password','webui','/api/auth/login'):
+            self.assertNotIn(gone,script)
+        self.assertEqual(self.seen,[])  # Pages are served without asking the Webapp.
+
+    def test_webapp_settings(self):
+        for path in ('ui','//other.example','https://other.example','/ui?x','/ui#x','/ui/../x'):
+            with patch.dict(os.environ,{'WEBAPP_PATH':path}), self.assertRaises(ValueError,msg=path):
+                load_viewer()
+        # The old WebUI settings are gone: they are neither read nor a fallback.
+        old={'WEBUI_URL':'http://127.0.0.1:8787','WEBUI_PATH':'/old'}
+        with patch.dict(os.environ,{**old,'WEBAPP_URL':'http://127.0.0.1:9000/','WEBAPP_PATH':'/'}):
+            module=load_viewer()
+        self.assertEqual((module.WEBAPP,module.WEBAPP_PATH),('http://127.0.0.1:9000',''))
+        with patch.dict(os.environ,old):
+            for name in ('WEBAPP_URL','WEBAPP_PATH'):os.environ.pop(name,None)
+            module=load_viewer()
+        self.assertEqual((module.WEBAPP,module.WEBAPP_PATH),('http://127.0.0.1:9119','/ui'))
+        self.assertFalse(hasattr(module,'WEBUI') or hasattr(module,'WEBUI_PATH'))
 
     async def test_authenticated_clip_and_analysis(self):
-        self.status['logged_in']=True
+        self.me=(200,SESSION)
         with tempfile.TemporaryDirectory() as folder, patch.object(viewer,'ROOT',Path(folder)):
             start=fixture(Path(folder))
             url=f'/api/recordings/{STEM}/audio?direction=input&start={start+1000}&end={start+2000}'
@@ -426,7 +547,7 @@ class AuthTests(unittest.IsolatedAsyncioTestCase):
             fixture(Path(folder))
             response=await self.client.delete(url,headers={'X-Requested-With':'XMLHttpRequest'})
             self.assertEqual(response.status,401)
-            self.status['logged_in']=True
+            self.me=(200,SESSION)
             response=await self.client.delete(url)
             self.assertEqual(response.status,403)
             self.assertEqual(len(list(Path(folder).iterdir())),3)
@@ -440,7 +561,7 @@ class AuthTests(unittest.IsolatedAsyncioTestCase):
             self.assertEqual(response.status,200)
 
     async def test_delete_moves_symlink_without_following_it(self):
-        self.status['logged_in']=True
+        self.me=(200,SESSION)
         with tempfile.TemporaryDirectory() as folder, tempfile.TemporaryDirectory() as outside, patch.object(viewer,'ROOT',Path(folder)):
             fixture(Path(folder))
             external=Path(outside)/'private.txt'

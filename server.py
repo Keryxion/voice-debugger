@@ -1,4 +1,4 @@
-"""Interaction viewer. Authentication is delegated to the local Hermes WebUI."""
+"""Interaction viewer. Authentication is delegated to the local Hermes gateway Webapp."""
 import asyncio
 import io
 from html import escape
@@ -17,11 +17,12 @@ import numpy as np
 HERMES_HOME = Path(os.environ.get('HERMES_HOME', str(Path.home() / '.hermes'))).expanduser()
 ROOT = Path(os.environ.get('RECORDINGS_DIR', str(HERMES_HOME / 'logs/converse-recordings'))).expanduser()
 STATIC = Path(__file__).parent / 'static'
-WEBUI = os.environ.get('WEBUI_URL', 'http://127.0.0.1:8787')
-WEBUI_PATH = os.environ.get('WEBUI_PATH', '/ui').rstrip('/')
-if WEBUI_PATH and (not WEBUI_PATH.startswith('/') or WEBUI_PATH.startswith('//')
-                   or any(c in WEBUI_PATH for c in ('?', '#', '..'))):
-    raise ValueError('WEBUI_PATH must be a same-origin URL path')
+WEBAPP = os.environ.get('WEBAPP_URL', 'http://127.0.0.1:9119').rstrip('/')
+WEBAPP_PATH = os.environ.get('WEBAPP_PATH', '/ui').rstrip('/')
+if WEBAPP_PATH and (not WEBAPP_PATH.startswith('/') or WEBAPP_PATH.startswith('//')
+                    or any(c in WEBAPP_PATH for c in ('?', '#', '..'))):
+    raise ValueError('WEBAPP_PATH must be a same-origin URL path')
+AUTH_TIMEOUT = 5
 ID = re.compile(r'input-[a-f0-9]{32}\Z')
 MAX_CLIP_SECONDS = 120
 INCOMPLETE = ('writer_error', 'recording_unavailable', 'max_age')
@@ -334,13 +335,20 @@ def analyze(samples, rate):
 @web.middleware
 async def auth(request, handler):
     if request.path.startswith('/api/'):
+        # Only the browser's cookies are forwarded. The Webapp's sign-in gate verifies them and
+        # answers 200 with the session, or 401. Anything else is an outage: fail closed.
+        unavailable = web.HTTPServiceUnavailable(text='Hermes Webapp authentication is unavailable')
         try:
-            async with request.app['http'].get(WEBUI + '/api/auth/status', headers={'Cookie': request.headers.get('Cookie', '')}) as r:
-                status = await r.json()
+            async with request.app['http'].get(WEBAPP + '/api/auth/me', allow_redirects=False,
+                                               headers={'Cookie': '; '.join(request.headers.getall('Cookie', []))}) as r:
+                status = r.status
+                session = await r.json() if status == 200 else None
         except Exception:
-            raise web.HTTPServiceUnavailable(text='WebUI authentication is unavailable')
-        if not status.get('auth_enabled') or not status.get('logged_in'):
-            raise web.HTTPUnauthorized(text='Sign in to the Hermes WebUI')
+            raise unavailable
+        if status == 401:
+            raise web.HTTPUnauthorized(text='Sign in to the Hermes Webapp')
+        if status != 200 or not isinstance(session, dict) or not session.get('user_id'):
+            raise unavailable
     response = await handler(request)
     response.headers.update({'Cache-Control': 'no-store', 'X-Content-Type-Options': 'nosniff',
                              'Referrer-Policy': 'same-origin', 'X-Frame-Options': 'SAMEORIGIN',
@@ -502,7 +510,7 @@ async def raw(request):
 
 
 async def lifecycle(app):
-    async with ClientSession(timeout=ClientTimeout(total=5), cookie_jar=__import__('aiohttp').DummyCookieJar()) as http:
+    async with ClientSession(timeout=ClientTimeout(total=AUTH_TIMEOUT), cookie_jar=__import__('aiohttp').DummyCookieJar()) as http:
         app['http'] = http
         yield
 
@@ -515,7 +523,7 @@ async def index(request):
                    or any(c in prefix for c in ('?', '#', '..'))):
         raise web.HTTPBadRequest()
     template = await asyncio.to_thread((STATIC / 'index.html').read_text)
-    return web.Response(text=template.replace('__WEBUI_PATH__', escape(WEBUI_PATH, quote=True))
+    return web.Response(text=template.replace('__WEBAPP_PATH__', escape(WEBAPP_PATH, quote=True))
                                       .replace('__BASE_PATH__', escape(prefix, quote=True)),
                         content_type='text/html')
 
