@@ -272,7 +272,7 @@ def pcm_read(path, first, last):
     return np.empty(0, dtype=np.int16), rate or 16000
 
 
-def clip(stem, direction, start, end, turn_id=None, max_seconds=MAX_CLIP_SECONDS):
+def clip(stem, direction, start, end, turn_id=None, max_seconds=MAX_CLIP_SECONDS, *, strict=False):
     events = timeline(stem)
     meta = describe(stem, events)
     rate = meta['rate' if direction == 'input' else 'output_rate']
@@ -310,6 +310,8 @@ def clip(stem, direction, start, end, turn_id=None, max_seconds=MAX_CLIP_SECONDS
                 break
         return np.concatenate(parts), rate, start
     except FileNotFoundError:
+        if strict:
+            raise
         return np.empty(0, dtype=np.int16), rate, start
 
 
@@ -675,7 +677,7 @@ def export_saved(collection, capture_id):
                           f'-{i}' if len(output_sources) > 1 else '') for i, source in enumerate(output_sources)]
                 output_clips = []
                 for direction, source, first, last, tid, suffix in jobs:
-                    samples, rate, _ = clip(source, direction, first, last, tid, max_seconds=300)
+                    samples, rate, _ = clip(source, direction, first, last, tid, max_seconds=300, strict=True)
                     if not len(samples):
                         continue
                     data = io.BytesIO()
@@ -703,18 +705,29 @@ async def negatives(request):
     return web.json_response(await asyncio.to_thread(list_saved, request.match_info['collection']))
 
 
+class _ArchiveState:
+    def __init__(self):
+        self.lock = asyncio.Lock()
+        self.deletions = 0
+
+
 async def archive_change(request, operation, *args):
-    # Order rebuilds/deletes of this artifact while unrelated saved captures stay independent.
     key = (request.match_info['collection'], request.match_info['capture_id'])
-    locks = request.app['archive_locks']
-    lock = locks.get(key)
-    if lock is None:
-        locks[key] = lock = asyncio.Lock()
-    async with lock:
-        if operation is export_saved:
-            # Wait outside all worker threads, keeping the dedicated build queue bounded.
-            async with request.app['export_slot']:
+    states = request.app['archive_states']
+    state = states.get(key)
+    if state is None:
+        states[key] = state = _ArchiveState()
+    if operation is export_saved:
+        deletions = state.deletions
+        # Pending builds hold no artifact lock, so deletion can supersede them immediately.
+        async with request.app['export_slot']:
+            async with state.lock:
+                if deletions != state.deletions:
+                    raise web.HTTPConflict(text='Export was superseded by deletion.')
                 return await _archive_worker(request.app['export_executor'], operation, *args)
+    async with state.lock:
+        # Supersede pending builds even if the delete requester disconnects during disk I/O.
+        state.deletions += 1
         return await _archive_worker(None, operation, *args)
 
 
@@ -730,7 +743,10 @@ async def _archive_worker(executor, operation, *args):
 async def export_sample(request):
     if request.headers.get('X-Requested-With') != 'XMLHttpRequest':
         raise web.HTTPForbidden()
-    path = await archive_change(request, export_saved, request.match_info['collection'], request.match_info['capture_id'])
+    try:
+        path = await archive_change(request, export_saved, request.match_info['collection'], request.match_info['capture_id'])
+    except FileNotFoundError:
+        raise web.HTTPConflict(text='Source audio was removed during export. Any previous ZIP was kept.')
     return web.json_response({'exported': True, 'file': path.name})
 
 
@@ -758,7 +774,7 @@ async def delete_negative(request):
 
 def create_app():
     app = web.Application(middlewares=[auth])
-    app['archive_locks'] = weakref.WeakValueDictionary()
+    app['archive_states'] = weakref.WeakValueDictionary()
     app['export_slot'] = asyncio.Semaphore(1)
     app.cleanup_ctx.append(lifecycle)
     app.router.add_get('/api/{collection:negative-samples|to-review}', negatives)

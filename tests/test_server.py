@@ -630,6 +630,72 @@ class AuthTests(unittest.IsolatedAsyncioTestCase):
             self.assertEqual(destination.read_bytes(), b'previous export')
             self.assertEqual(list(destination.parent.iterdir()), [destination])
 
+    async def test_delete_supersedes_export_waiting_for_build_slot(self):
+        self.status['logged_in'] = True
+        with tempfile.TemporaryDirectory() as folder, patch.object(viewer, 'ROOT', Path(folder)):
+            cid = 'd' * 32
+            destination = Path(folder) / 'to-review' / (cid + '.zip')
+            destination.parent.mkdir()
+            destination.write_bytes(b'previous export')
+            slot = self.client.server.app['export_slot']
+            await slot.acquire()  # An unrelated build owns the dedicated worker.
+            queued = asyncio.Event()
+            original_change = viewer.archive_change
+            async def observe(request, operation, *args):
+                if operation is viewer.export_saved:
+                    queued.set()
+                return await original_change(request, operation, *args)
+            headers = {'X-Requested-With': 'XMLHttpRequest'}
+            with patch.object(viewer, 'archive_change', observe), patch.object(viewer, 'export_saved') as build:
+                task = asyncio.create_task(self.client.post(f'/api/to-review/{cid}/export', headers=headers))
+                try:
+                    await asyncio.wait_for(queued.wait(), 3)
+                    response = await asyncio.wait_for(self.client.delete(
+                        f'/api/to-review/{cid}', headers=headers), 2)
+                    self.assertEqual(response.status, 200)
+                    self.assertFalse(destination.exists())
+                finally:
+                    slot.release()
+                    response = await task
+                self.assertEqual(response.status, 409)
+                build.assert_not_called()
+                self.assertFalse(destination.exists())
+
+    async def test_missing_selected_audio_keeps_previous_zip(self):
+        self.status['logged_in'] = True
+        with tempfile.TemporaryDirectory() as folder, patch.object(viewer, 'ROOT', Path(folder)):
+            root = Path(folder)
+            start = fixture(root)
+            source = root / (STEM + '.jsonl')
+            events = [json.loads(line) for line in source.read_text().splitlines()]
+            for event in events:
+                if event.get('event') == 'audio' and event.get('direction') == 'output':
+                    event['turn_id'] = 'test-turn'
+            source.write_text(''.join(json.dumps(event) + '\n' for event in events))
+            cid = 'f' * 32
+            rows = [{'event': 'turn', 'turn_id': 'test-turn', 'session_id': 'synthetic',
+                     'recording': STEM, 'start_ms': start, 'user_end_ms': start + 2500,
+                     'end_ms': start + 6000},
+                    {'event': 'review_requested', 'turn_id': cid,
+                     'session_id': 'synthetic', 'unix_ms': start + 6000}]
+            (root / 'turns.jsonl').write_text(''.join(json.dumps(row) + '\n' for row in rows))
+            destination = root / 'to-review' / (cid + '.zip')
+            destination.parent.mkdir()
+            destination.write_bytes(b'previous export')
+            (root / (STEM + '-output.wav')).unlink()
+            # Interactive playback still tolerates missing audio; exports cannot silently omit it.
+            samples, _, _ = viewer.clip(STEM, 'output', start, start + 6000, 'test-turn')
+            self.assertEqual(len(samples), 0)
+            samples, _, _ = viewer.clip(STEM, 'output', start + 7000, start + 8000,
+                                        'test-turn', strict=True)
+            self.assertEqual(len(samples), 0)  # No selected chunks is a valid empty clip.
+            response = await self.client.post(f'/api/to-review/{cid}/export',
+                                               headers={'X-Requested-With': 'XMLHttpRequest'})
+            self.assertEqual(response.status, 409)
+            self.assertIn('Source audio was removed', await response.text())
+            self.assertEqual(destination.read_bytes(), b'previous export')
+            self.assertEqual(list(destination.parent.iterdir()), [destination])
+
     async def test_report_cannot_export_itself_as_a_negative(self):
         self.status['logged_in'] = True
         with tempfile.TemporaryDirectory() as folder, patch.object(viewer, 'ROOT', Path(folder)):

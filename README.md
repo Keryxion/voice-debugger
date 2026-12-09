@@ -85,7 +85,9 @@ expire by age/count; the turn log has size-only retention and no age expiry. Exp
 sources disappear. Exported ZIPs remain browsable after log rotation until **Delete export**.
 Exports build one at a time on a dedicated worker, writing the ZIP directly to a private
 temporary file before atomic publication. Queued exports wait asynchronously; reads and
-unrelated deletions retain their own worker capacity.
+unrelated deletions retain their own worker capacity. Deletion supersedes queued rebuilds
+for that ZIP. If selected source audio disappears during a rebuild, the previous ZIP is kept;
+a genuinely empty audio selection remains valid.
 
 Both views support search and bookmarks (`?view=negative-samples`, `?view=to-review`) and use
 the existing WebUI authentication. Requires the revised writer in
