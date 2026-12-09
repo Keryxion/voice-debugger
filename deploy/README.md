@@ -11,6 +11,11 @@ HTTP endpoint. On failure it restores the previous commit and dependencies and r
 again. Deploys are serialized and a dirty checkout is refused. The checkout's
 `.git/alpha-deploy.log` records successful deploys. The check assumes the default port 8793.
 
+An alpha deploy replaces the code only: it does not touch the host's proxy routes or the
+service's environment. Sign-in works only on a host that already routes the viewer inside the
+Webapp's mount, as `deploy/traefik.yml` does, with a matching `WEBAPP_PATH` (see
+[Authentication](../README.md#authentication)). Anywhere else the viewer answers 401 to everyone.
+
 ## One-time setup
 
 - Enable Crow for this repository and configure its deployment webhook. Add deployment-event

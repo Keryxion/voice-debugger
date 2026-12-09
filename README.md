@@ -18,7 +18,7 @@ origin so the Webapp's session cookies reach both. Configure `WEBAPP_URL` and `W
 the installation. The viewer denies recording access when the Webapp is unavailable or
 answers anything but a session.
 
-Selecting a recording updates the address bar to `/voice-debugger/recordings/input-<id>`. Copy that URL to
+Selecting a recording updates the address bar to `/ui/voice-debugger/recordings/input-<id>`. Copy that URL to
 open the same recording directly, including after signing in. Browser Back and Forward follow
 recording selections. Shared links require the existing Webapp sign-in.
 
@@ -81,10 +81,9 @@ The browser must send the Webapp's cookies to the viewer's path. The Webapp scop
 to the `X-Forwarded-Prefix` it is served under: behind a proxy that strips `/ui` they are named
 `__Secure-hermes_session_…` with `Path=/ui`, and the browser does not send those to
 `/voice-debugger/`. A viewer outside the Webapp's cookie path never sees a session and answers
-401 to a signed-in browser. Two layouts work: the Webapp at the root of the origin (no prefix,
-`Path=/`, `WEBAPP_PATH=/`), or the viewer inside the Webapp's mount, for example a proxy router
-for `/ui/voice-debugger/` that takes priority over the Webapp's `/ui/` and strips
-`/ui/voice-debugger`.
+401 to a signed-in browser. Two layouts work: the viewer inside the Webapp's mount, which is
+what `deploy/` sets up (the Webapp at `/ui/`, the viewer at `/ui/voice-debugger/`), or the Webapp
+at the root of the origin (no prefix, `Path=/`, `WEBAPP_PATH=/`) with the viewer at any path.
 
 The Webapp's sign-in page returns only to a path inside its own mount (`next` is a same-origin
 path taken relative to it). When the viewer is served inside `WEBAPP_PATH`, **Sign in** opens
@@ -97,6 +96,13 @@ not passed back to the browser; it gets its own the next time it loads the Webap
 safe with the password provider, whose refresh tokens stay valid after use. A provider that
 rotates refresh tokens and detects reuse can end the sign-in when the viewer's check spends
 one, so open the Webapp before the viewer once the access token has expired.
+
+Each renewal writes a `refresh_success` record to the Webapp's audit log, and a browser still
+holding the old cookies would cause one on every request. So an answer that renewed the session
+is reused for 60 seconds for requests carrying exactly the same `Cookie` header: about one
+renewal a minute while the viewer is open, until the browser loads the Webapp. During those 60
+seconds a sign-out in the Webapp is not yet seen by the viewer. A session the Webapp accepts
+without renewing is checked on every request, and a 401 or 503 is never reused.
 
 `WEBUI_URL` and `WEBUI_PATH` (the earlier hermes-webui integration) are no longer read.
 
@@ -115,7 +121,7 @@ Recordings default to `$HERMES_HOME/logs/converse-recordings`, with `HERMES_HOME
 
 Listens only on `127.0.0.1:8793`. `WEBAPP_URL` defaults to `http://127.0.0.1:9119`, `WEBAPP_PATH` to
 `/ui` and `PORT` to 8793.
-Traefik strips `/voice-debugger` before forwarding. Frontend assets are local, without a CDN or build.
+Traefik strips the viewer's URL prefix before forwarding. Frontend assets are local, without a CDN or build.
 Enable capture in hermes-converse separately with `HERMES_VOICE_DEBUG=1` and
 `HERMES_CONVERSE_SERVER_RECORDING=1` in the gateway service environment, then restart that service.
 
@@ -147,11 +153,13 @@ in the Hermes config) listens on another loopback address. Change `WEBAPP_PATH` 
 same-origin browser mount differs from `/ui` (use `/` for a root mount).
 
 For Traefik, copy `deploy/traefik.yml`, replace `hermes.example.com` with the machine's hostname,
-and adjust the entry point and certificate resolver to match its existing configuration. Where the
-Webapp is mounted under a prefix, change the rule and both middlewares to a path inside that mount
-(see [Authentication](#authentication)).
+and adjust the entry point and certificate resolver to match its existing configuration.
 Install that edited file into Traefik's dynamic configuration directory. It routes
-`https://<hostname>/voice-debugger/` to the local service and strips the URL prefix.
+`https://<hostname>/ui/voice-debugger/` to the local service, strips the URL prefix, and redirects
+the earlier `/voice-debugger/` address there. The viewer has to sit inside the Webapp's mount
+(see [Authentication](#authentication)): the file assumes the Webapp is routed at `/ui` with a
+priority below 210. For another mount, change `/ui` in the rule, both middlewares and
+`WEBAPP_PATH` together.
 
 To update, fetch and check out the intended commit or branch, then run
 `systemctl --user restart voice-debugger`. Use `git status`, `git remote -v`, and

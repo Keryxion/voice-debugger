@@ -1,5 +1,6 @@
 """Interaction viewer. Authentication is delegated to the local Hermes gateway Webapp."""
 import asyncio
+import hashlib
 import io
 from html import escape
 import json
@@ -9,6 +10,7 @@ import re
 import stat
 import struct
 import threading
+from time import monotonic
 import wave
 
 from aiohttp import ClientSession, ClientTimeout, web
@@ -23,6 +25,7 @@ if WEBAPP_PATH and (not WEBAPP_PATH.startswith('/') or WEBAPP_PATH.startswith('/
                     or any(c in WEBAPP_PATH for c in ('?', '#', '..'))):
     raise ValueError('WEBAPP_PATH must be a same-origin URL path')
 AUTH_TIMEOUT = 5
+AUTH_REUSE = 60  # seconds an answer that renewed the session stands in for asking again
 ID = re.compile(r'input-[a-f0-9]{32}\Z')
 MAX_CLIP_SECONDS = 120
 INCOMPLETE = ('writer_error', 'recording_unavailable', 'max_age')
@@ -338,17 +341,31 @@ async def auth(request, handler):
         # Only the browser's cookies are forwarded. The Webapp's sign-in gate verifies them and
         # answers 200 with the session, or 401. Anything else is an outage: fail closed.
         unavailable = web.HTTPServiceUnavailable(text='Hermes Webapp authentication is unavailable')
-        try:
-            async with request.app['http'].get(WEBAPP + '/api/auth/me', allow_redirects=False,
-                                               headers={'Cookie': '; '.join(request.headers.getall('Cookie', []))}) as r:
-                status = r.status
-                session = await r.json() if status == 200 else None
-        except Exception:
-            raise unavailable
-        if status == 401:
-            raise web.HTTPUnauthorized(text='Sign in to the Hermes Webapp')
-        if status != 200 or not isinstance(session, dict) or not session.get('user_id'):
-            raise unavailable
+        cookie = '; '.join(request.headers.getall('Cookie', []))
+        key, renewed = hashlib.sha256(cookie.encode('utf-8', 'surrogateescape')).digest(), request.app['renewed']
+        if renewed.get(key, 0) <= monotonic():
+            renewed.pop(key, None)
+            try:
+                async with request.app['http'].get(WEBAPP + '/api/auth/me', allow_redirects=False,
+                                                   headers={'Cookie': cookie}) as r:
+                    status, renewal = r.status, 'Set-Cookie' in r.headers
+                    session = await r.json() if status == 200 else None
+            except Exception:
+                raise unavailable
+            if status == 401:
+                raise web.HTTPUnauthorized(text='Sign in to the Hermes Webapp')
+            if status != 200 or not isinstance(session, dict) or not session.get('user_id'):
+                raise unavailable
+            if renewal:
+                # The Webapp renewed an expired access token and put the new cookies on an answer
+                # the browser never sees, so these cookies would make it renew, and write an audit
+                # record, on every request. Only that answer is reused, and only briefly; a session
+                # the Webapp accepts as it stands is asked about every time.
+                now = monotonic()
+                for old in [k for k, expires in renewed.items() if expires <= now]:
+                    del renewed[old]
+                if len(renewed) < 256:
+                    renewed[key] = now + AUTH_REUSE
     response = await handler(request)
     response.headers.update({'Cache-Control': 'no-store', 'X-Content-Type-Options': 'nosniff',
                              'Referrer-Policy': 'same-origin', 'X-Frame-Options': 'SAMEORIGIN',
@@ -530,6 +547,7 @@ async def index(request):
 
 def create_app():
     app = web.Application(middlewares=[auth])
+    app['renewed'] = {}
     app.cleanup_ctx.append(lifecycle)
     app.router.add_get('/api/recordings', sessions)
     app.router.add_post('/api/recordings/delete', delete_many)

@@ -455,6 +455,54 @@ class AuthTests(unittest.IsolatedAsyncioTestCase):
         self.assertEqual(response.status,200)
         self.assertNotIn('Set-Cookie',response.headers)
 
+    async def test_only_an_answer_that_renewed_the_session_is_reused(self):
+        # A session the Webapp accepts as it stands is asked about on every request.
+        self.me=(200,SESSION);live={'Cookie':'hermes_session_at=live'}
+        for _ in range(3):self.assertEqual((await self.client.get('/api/recordings',headers=live)).status,200)
+        self.assertEqual(len(self.seen),3)
+        # Signing out there takes effect on the next request here.
+        self.me=(401,UNAUTHENTICATED)
+        self.assertEqual((await self.client.get('/api/recordings',headers=live)).status,401)
+        # An expired access token makes the Webapp renew (one audit record each time) and set
+        # cookies the browser never gets: that answer stands for AUTH_REUSE seconds.
+        async def renewed(request):
+            response=web.json_response(SESSION);response.set_cookie('hermes_session_at','rotated');return response
+        self.me=renewed;stale={'Cookie':'hermes_session_rt=stale'};self.seen.clear()
+        clock=[1000.0]
+        with patch.object(viewer,'monotonic',lambda:clock[0]):
+            for _ in range(5):
+                response=await self.client.get('/api/recordings',headers=stale)
+                self.assertEqual(response.status,200);self.assertNotIn('Set-Cookie',response.headers)
+            self.assertEqual(len(self.seen),1)
+            # Other cookies are another browser: never served from this one's answer.
+            self.me=(401,UNAUTHENTICATED)
+            for cookie in ('hermes_session_rt=other','hermes_session_rt=stale; x=1',''):
+                self.assertEqual((await self.client.get('/api/recordings',headers={'Cookie':cookie})).status,401)
+            self.assertEqual((await self.client.get('/api/recordings')).status,401)
+            self.assertEqual((await self.client.get('/api/recordings',headers=stale)).status,200)
+            # After the window the Webapp is asked again, and its 401 and 503 are never reused.
+            clock[0]+=viewer.AUTH_REUSE
+            self.assertEqual((await self.client.get('/api/recordings',headers=stale)).status,401)
+            self.me=(500,{});self.assertEqual((await self.client.get('/api/recordings',headers=stale)).status,503)
+            self.me=(200,SESSION);self.assertEqual((await self.client.get('/api/recordings',headers=stale)).status,200)
+            self.me=(401,UNAUTHENTICATED)
+            self.assertEqual((await self.client.get('/api/recordings',headers=stale)).status,401)
+            # An answer that sets cookies but is not a session is not reused either.
+            async def cleared(request):
+                response=web.json_response(UNAUTHENTICATED,status=401);response.del_cookie('hermes_session_at');return response
+            async def odd(request):
+                response=web.json_response({});response.set_cookie('hermes_session_at','x');return response
+            for answer,status in ((cleared,401),(odd,503)):
+                self.me=answer;self.assertEqual((await self.client.get('/api/recordings',headers=stale)).status,status)
+            self.assertEqual(self.client.app['renewed'],{})
+            # The table is bounded.
+            self.me=renewed
+            for n in range(300):await self.client.get('/api/recordings',headers={'Cookie':f'n={n}'})
+            self.assertEqual(len(self.client.app['renewed']),256)
+            clock[0]+=viewer.AUTH_REUSE
+            await self.client.get('/api/recordings',headers=stale)
+            self.assertEqual(len(self.client.app['renewed']),1)
+
     async def test_no_cookie_is_not_a_session(self):
         # The viewer never decides by itself: without a cookie the Webapp still answers.
         response=await self.client.get('/api/recordings')
